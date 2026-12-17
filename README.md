@@ -16,8 +16,7 @@
 ## Install
 
 ```bash
-brew tap latreon/tap     # once
-brew install overload
+brew install latreon/tap/overload
 ```
 
 Update later with `brew upgrade overload`.
