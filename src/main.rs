@@ -32,9 +32,9 @@ const FOLDER_TABLE: u16 = 160;
 const FOLDER_WIDTH: u16 = 24;
 /// Name column width on wide screens, so the detail columns get the space.
 const NAME_WIDTH: u16 = 24;
-const HELP: &str = " j/↑↓ move · / filter · c m n sort · t group · space mark · p pin · k kill · K kill one · ? help · q quit ";
+const HELP: &str = " j/k/↑↓ move · / filter · c m n sort · t group · space mark · p pin · x kill · X kill one · ? help · q quit ";
 /// Key bar for narrow terminals, where `HELP` would be cut off.
-const SHORT_HELP: &str = " j/↑↓ move · / filter · c m n sort · k kill · ? all keys · q quit ";
+const SHORT_HELP: &str = " j/k/↑↓ move · / filter · c m n sort · x kill · ? all keys · q quit ";
 
 /// Levels for sparkline / bar glyphs, low → high.
 const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -648,17 +648,17 @@ fn render(frame: &mut Frame, app: &App, stats: &SysStats) {
 /// Centered popup with every key and the recent kills.
 fn render_help(frame: &mut Frame, app: &App, area: Rect) {
     let keys = [
-        ("j / ↓  ↑", "move"),
+        ("j/k / ↑↓", "move down / up"),
         ("g / G", "jump to top / bottom"),
         ("/", "filter by name"),
         ("c m n", "sort by CPU, memory, name"),
         ("t", "group helpers on or off"),
         ("space", "mark a row, Esc clears marks"),
         ("p", "pin the row on top"),
-        ("k", "kill the row or all marked rows"),
-        ("K", "kill only the busiest process of the row"),
+        ("x", "kill the row or all marked rows"),
+        ("X", "kill only the heaviest process of the row"),
         ("?", "show this help"),
-        ("q", "quit"),
+        ("q / ^C", "quit"),
     ];
     let bold = Style::default().add_modifier(Modifier::BOLD);
     let dim = Style::default().fg(Color::DarkGray);
@@ -883,10 +883,10 @@ USAGE:
     overload --help                Show this help
 
 TUI KEYS:
-    j / ↑ ↓   move      g / G   top / bottom     / filter
+    j/k / ↑↓  move      g / G   top / bottom     / filter
     c m n     sort      t       group helpers    space mark
-    p         pin       k       kill             K kill busiest only
-    ?         help      q       quit";
+    p         pin       x       kill             X kill heaviest only
+    ?         help      q / ^C  quit";
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -1248,7 +1248,7 @@ fn run<B: Backend>(
         if has_event {
             if let Event::Key(key) = event::read()? {
                 if key.kind == event::KeyEventKind::Press {
-                    match app.handle_key(key.code) {
+                    match app.handle_key_event(key) {
                         Action::Quit => return Ok(()),
                         Action::Kill(targets, label) => {
                             // Kill every target with its real OS process name; register accepted pids.
@@ -1599,7 +1599,7 @@ mod tests {
         let mut app = App::new();
         app.set_rows(vec![proc(5000, "node", 10.0, 1.0)]);
         assert!(rendered_text(&app, 80, 12).contains("? all keys"));
-        assert!(rendered_text(&app, 160, 12).contains("K kill one"));
+        assert!(rendered_text(&app, 160, 12).contains("X kill one"));
     }
 
     #[test]

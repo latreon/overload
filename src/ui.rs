@@ -1,6 +1,6 @@
 use crate::classifier::{classify, Protection};
 use crate::collector::ProcRow;
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
@@ -371,12 +371,27 @@ impl App {
         }
     }
 
+    #[cfg(test)]
     pub fn handle_key(&mut self, code: KeyCode) -> Action {
+        self.handle_key_event(KeyEvent::from(code))
+    }
+
+    pub fn handle_key_event(&mut self, key: KeyEvent) -> Action {
+        let code = key.code;
+        let mods = key.modifiers;
+        if mods.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('c' | 'C')) {
+            return Action::Quit;
+        }
         if self.filtering {
-            return self.handle_filter_key(code);
+            return self.handle_filter_key(key);
         }
         if self.show_help {
-            self.show_help = false;
+            if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
+                self.show_help = false;
+            }
+            return Action::None;
+        }
+        if mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
             return Action::None;
         }
 
@@ -411,7 +426,7 @@ impl App {
                 }
                 Action::None
             }
-            KeyCode::Up => {
+            KeyCode::Char('k') | KeyCode::Up => {
                 self.selected = self.selected.saturating_sub(1);
                 Action::None
             }
@@ -465,8 +480,7 @@ impl App {
                 }
                 Action::None
             }
-            KeyCode::Char('K') => {
-                // Collector rows come busiest first, so the first pid is the busiest member.
+            KeyCode::Char('X') => {
                 let Some(d) = self.display.get(self.selected) else {
                     return Action::None;
                 };
@@ -474,11 +488,13 @@ impl App {
                     self.status = Some(format!("{} is protected — not killed", d.label));
                     return Action::None;
                 }
-                let target = d.targets[0].clone();
+                let target = self
+                    .heaviest_member(d)
+                    .unwrap_or_else(|| d.targets[0].clone());
                 let pid = target.pid;
                 Action::Kill(vec![target], format!("{} ({pid})", d.label))
             }
-            KeyCode::Char('k') => {
+            KeyCode::Char('x') => {
                 if !self.marked.is_empty() {
                     return self.kill_marked();
                 }
@@ -494,6 +510,25 @@ impl App {
             }
             _ => Action::None,
         }
+    }
+
+    /// Pick the single heaviest member of `row` according to the active sort
+    /// (highest memory when sorted by RAM, otherwise highest CPU).
+    fn heaviest_member(&self, row: &DisplayRow) -> Option<KillTarget> {
+        self.raw
+            .iter()
+            .filter(|r| row.pids.contains(&r.pid))
+            .max_by(|a, b| match self.sort {
+                Sort::Ram => a
+                    .mem_bytes
+                    .cmp(&b.mem_bytes)
+                    .then_with(|| a.ram_pct.total_cmp(&b.ram_pct)),
+                _ => a.cpu_pct.total_cmp(&b.cpu_pct),
+            })
+            .map(|r| KillTarget {
+                pid: r.pid,
+                name: r.name.clone(),
+            })
     }
 
     /// Kill every marked, non-protected row. Clears the marks.
@@ -522,8 +557,35 @@ impl App {
         }
     }
 
-    fn handle_filter_key(&mut self, code: KeyCode) -> Action {
-        match code {
+    fn handle_filter_key(&mut self, key: KeyEvent) -> Action {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('u' | 'U') => {
+                    self.filter.clear();
+                    self.rebuild(true);
+                }
+                KeyCode::Char('w' | 'W') => {
+                    let trimmed = self.filter.trim_end().len();
+                    self.filter.truncate(trimmed);
+                    while let Some(ch) = self.filter.chars().next_back() {
+                        if ch.is_whitespace() {
+                            break;
+                        }
+                        self.filter.pop();
+                    }
+                    self.rebuild(true);
+                }
+                _ => {}
+            }
+            return Action::None;
+        }
+        if key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            return Action::None;
+        }
+        match key.code {
             KeyCode::Esc => {
                 self.filtering = false;
                 self.filter.clear();
@@ -607,10 +669,12 @@ mod tests {
     }
 
     #[test]
-    fn j_moves_down_like_arrow() {
+    fn j_and_k_move_down_and_up_like_arrows() {
         let mut a = app_with(vec![row(1, "alpha", 9.0), row(2, "bravo", 8.0)]);
         a.handle_key(KeyCode::Char('j'));
         assert_eq!(a.selected, 1);
+        a.handle_key(KeyCode::Char('k'));
+        assert_eq!(a.selected, 0);
     }
 
     #[test]
@@ -629,10 +693,10 @@ mod tests {
     }
 
     #[test]
-    fn k_on_killable_returns_kill_with_pids() {
+    fn x_on_killable_returns_kill_with_pids() {
         let mut a = app_with(vec![row(8981, "python", 99.0)]);
         assert_eq!(
-            a.handle_key(KeyCode::Char('k')),
+            a.handle_key(KeyCode::Char('x')),
             Action::Kill(
                 vec![KillTarget {
                     pid: 8981,
@@ -644,9 +708,9 @@ mod tests {
     }
 
     #[test]
-    fn k_on_protected_returns_none_and_sets_status() {
+    fn x_on_protected_returns_none_and_sets_status() {
         let mut a = app_with(vec![row(50, "WindowServer", 42.0)]);
-        assert_eq!(a.handle_key(KeyCode::Char('k')), Action::None);
+        assert_eq!(a.handle_key(KeyCode::Char('x')), Action::None);
         assert!(a.status.is_some());
     }
 
@@ -680,7 +744,7 @@ mod tests {
             row(1002, "Google Chrome Helper (GPU)", 5.0),
         ]);
         // Chrome is the top row by CPU.
-        match a.handle_key(KeyCode::Char('k')) {
+        match a.handle_key(KeyCode::Char('x')) {
             Action::Kill(mut targets, label) => {
                 assert_eq!(label, "Google Chrome");
                 targets.sort();
@@ -801,13 +865,13 @@ mod tests {
     }
 
     #[test]
-    fn k_with_marks_batch_kills_all_marked_killable_rows() {
+    fn x_with_marks_batch_kills_all_marked_killable_rows() {
         let mut a = app_with(vec![row(8981, "python", 99.0), row(8982, "node", 50.0)]);
         a.selected = 0;
         a.handle_key(KeyCode::Char(' ')); // mark python
         a.selected = 1;
         a.handle_key(KeyCode::Char(' ')); // mark node
-        match a.handle_key(KeyCode::Char('k')) {
+        match a.handle_key(KeyCode::Char('x')) {
             Action::Kill(mut targets, label) => {
                 targets.sort();
                 assert_eq!(
@@ -886,13 +950,14 @@ mod tests {
     }
 
     #[test]
-    fn shift_k_kills_only_the_first_member_of_a_group() {
-        let mut a = app_with(vec![
-            row(1001, "Google Chrome Helper (Renderer)", 10.0),
-            row(1002, "Google Chrome Helper (GPU)", 5.0),
-        ]);
+    fn shift_x_kills_heaviest_member_respecting_active_sort() {
+        let mut r_cpu = rowm(1001, "Google Chrome Helper (Renderer)", 40.0, 1.0);
+        r_cpu.mem_bytes = 100;
+        let mut r_ram = rowm(1002, "Google Chrome Helper (GPU)", 1.0, 35.0);
+        r_ram.mem_bytes = 9_000_000;
+        let mut a = app_with(vec![r_cpu, r_ram]);
         assert_eq!(
-            a.handle_key(KeyCode::Char('K')),
+            a.handle_key(KeyCode::Char('X')),
             Action::Kill(
                 vec![KillTarget {
                     pid: 1001,
@@ -901,6 +966,33 @@ mod tests {
                 "Google Chrome (1001)".to_string(),
             )
         );
+        a.handle_key(KeyCode::Char('m')); // switch to RAM sort
+        assert_eq!(
+            a.handle_key(KeyCode::Char('X')),
+            Action::Kill(
+                vec![KillTarget {
+                    pid: 1002,
+                    name: "Google Chrome Helper (GPU)".to_string(),
+                }],
+                "Google Chrome (1002)".to_string(),
+            )
+        );
+    }
+
+    #[test]
+    fn ctrl_c_quits_everywhere_and_ctrl_x_does_not_kill() {
+        let mut a = app_with(vec![row(8981, "python", 99.0)]);
+        let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        assert_eq!(a.handle_key_event(ctrl_x), Action::None);
+
+        a.handle_key(KeyCode::Char('/'));
+        a.handle_key(KeyCode::Char('p'));
+        let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        a.handle_key_event(ctrl_u);
+        assert!(a.filter.is_empty(), "Ctrl+U clears filter input");
+
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(a.handle_key_event(ctrl_c), Action::Quit);
     }
 
     #[test]
