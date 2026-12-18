@@ -26,10 +26,11 @@ const PROTECTED_NAMES: &[&str] = &[
     "configd",
     "powerd",
     "UserEventAgent",
+    "ControlCenter",
 ];
 
 pub fn classify(name: &str, pid: u32) -> Protection {
-    if pid < 100 {
+    if pid < 100 || pid == std::process::id() {
         return Protection::Protected;
     }
     if PROTECTED_NAMES.contains(&name) {
@@ -53,9 +54,18 @@ mod tests {
             "coreaudiod",
             "mds",
             "mds_stores",
+            "ControlCenter",
         ] {
             assert_eq!(classify(name, 5000), Protection::Protected, "{name}");
         }
+    }
+
+    #[test]
+    fn protects_own_pid() {
+        assert_eq!(
+            classify("overload", std::process::id()),
+            Protection::Protected
+        );
     }
 
     #[test]

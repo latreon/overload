@@ -12,12 +12,18 @@ pub const ALERT_CPU: f32 = 80.0;
 const ALERT_SAMPLES: usize = 20;
 const KILL_LOG_LEN: usize = 10;
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct KillTarget {
+    pub pid: u32,
+    pub name: String,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     None,
     Quit,
-    /// Kill every pid in the selected row (one pid, or a whole app group).
-    Kill(Vec<u32>, String),
+    /// Kill every target in the selected row or batch, preserving each real OS process name.
+    Kill(Vec<KillTarget>, String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +52,7 @@ pub struct DisplayRow {
     pub cpu_pct: f32,
     pub ram_pct: f32,
     pub pids: Vec<u32>,
+    pub targets: Vec<KillTarget>,
     pub count: usize,
     pub protected: bool,
     /// Listening TCP ports (union across the group's members), sorted.
@@ -256,6 +263,7 @@ impl App {
                     cpu_pct: 0.0,
                     ram_pct: 0.0,
                     pids: Vec::new(),
+                    targets: Vec::new(),
                     count: 0,
                     protected: false,
                     ports: Vec::new(),
@@ -274,6 +282,10 @@ impl App {
                 entry.write_per_sec += r.write_per_sec;
                 entry.run_time_secs = entry.run_time_secs.max(r.run_time_secs);
                 entry.pids.push(r.pid);
+                entry.targets.push(KillTarget {
+                    pid: r.pid,
+                    name: r.name.clone(),
+                });
                 entry.count += 1;
                 entry.protected = entry.protected || protected;
                 for &p in &r.ports {
@@ -295,6 +307,10 @@ impl App {
                     cpu_pct: r.cpu_pct,
                     ram_pct: r.ram_pct,
                     pids: vec![r.pid],
+                    targets: vec![KillTarget {
+                        pid: r.pid,
+                        name: r.name.clone(),
+                    }],
                     count: 1,
                     protected: classify(&r.name, r.pid) == Protection::Protected,
                     ports: r.ports.clone(),
@@ -458,8 +474,9 @@ impl App {
                     self.status = Some(format!("{} is protected — not killed", d.label));
                     return Action::None;
                 }
-                let pid = d.pids[0];
-                Action::Kill(vec![pid], format!("{} ({pid})", d.label))
+                let target = d.targets[0].clone();
+                let pid = target.pid;
+                Action::Kill(vec![target], format!("{} ({pid})", d.label))
             }
             KeyCode::Char('k') => {
                 if !self.marked.is_empty() {
@@ -472,7 +489,7 @@ impl App {
                     self.status = Some(format!("{} is protected — not killed", d.label));
                     Action::None
                 } else {
-                    Action::Kill(d.pids.clone(), d.label.clone())
+                    Action::Kill(d.targets.clone(), d.label.clone())
                 }
             }
             _ => Action::None,
@@ -481,7 +498,7 @@ impl App {
 
     /// Kill every marked, non-protected row. Clears the marks.
     fn kill_marked(&mut self) -> Action {
-        let mut pids = Vec::new();
+        let mut targets = Vec::new();
         let mut rows = 0usize;
         let mut skipped_protected = 0usize;
         for d in &self.display {
@@ -489,19 +506,19 @@ impl App {
                 if d.protected {
                     skipped_protected += 1;
                 } else {
-                    pids.extend(&d.pids);
+                    targets.extend(d.targets.iter().cloned());
                     rows += 1;
                 }
             }
         }
         self.marked.clear();
-        if pids.is_empty() {
+        if targets.is_empty() {
             self.status = Some(format!(
                 "nothing killable selected ({skipped_protected} protected)"
             ));
             Action::None
         } else {
-            Action::Kill(pids, format!("{rows} selected"))
+            Action::Kill(targets, format!("{rows} selected"))
         }
     }
 
@@ -616,7 +633,13 @@ mod tests {
         let mut a = app_with(vec![row(8981, "python", 99.0)]);
         assert_eq!(
             a.handle_key(KeyCode::Char('k')),
-            Action::Kill(vec![8981], "python".to_string())
+            Action::Kill(
+                vec![KillTarget {
+                    pid: 8981,
+                    name: "python".to_string(),
+                }],
+                "python".to_string(),
+            )
         );
     }
 
@@ -658,11 +681,22 @@ mod tests {
         ]);
         // Chrome is the top row by CPU.
         match a.handle_key(KeyCode::Char('k')) {
-            Action::Kill(pids, label) => {
+            Action::Kill(mut targets, label) => {
                 assert_eq!(label, "Google Chrome");
-                let mut p = pids.clone();
-                p.sort();
-                assert_eq!(p, vec![1001, 1002]);
+                targets.sort();
+                assert_eq!(
+                    targets,
+                    vec![
+                        KillTarget {
+                            pid: 1001,
+                            name: "Google Chrome Helper (Renderer)".to_string(),
+                        },
+                        KillTarget {
+                            pid: 1002,
+                            name: "Google Chrome Helper (GPU)".to_string(),
+                        },
+                    ]
+                );
             }
             other => panic!("expected Kill, got {other:?}"),
         }
@@ -774,9 +808,21 @@ mod tests {
         a.selected = 1;
         a.handle_key(KeyCode::Char(' ')); // mark node
         match a.handle_key(KeyCode::Char('k')) {
-            Action::Kill(mut pids, label) => {
-                pids.sort();
-                assert_eq!(pids, vec![8981, 8982]);
+            Action::Kill(mut targets, label) => {
+                targets.sort();
+                assert_eq!(
+                    targets,
+                    vec![
+                        KillTarget {
+                            pid: 8981,
+                            name: "python".to_string(),
+                        },
+                        KillTarget {
+                            pid: 8982,
+                            name: "node".to_string(),
+                        },
+                    ]
+                );
                 assert_eq!(label, "2 selected");
             }
             other => panic!("expected batch Kill, got {other:?}"),
@@ -847,7 +893,13 @@ mod tests {
         ]);
         assert_eq!(
             a.handle_key(KeyCode::Char('K')),
-            Action::Kill(vec![1001], "Google Chrome (1001)".to_string())
+            Action::Kill(
+                vec![KillTarget {
+                    pid: 1001,
+                    name: "Google Chrome Helper (Renderer)".to_string(),
+                }],
+                "Google Chrome (1001)".to_string(),
+            )
         );
     }
 
