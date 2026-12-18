@@ -1,7 +1,7 @@
 name: Release
 
-# A `v*` tag builds the binaries and attaches them to the GitHub release.
-# The pull request and manual triggers only build, to check this file.
+# A `v*` tag builds signed macOS binaries, attaches them + generated Formula to
+# the GitHub release, and syncs `latreon/homebrew-tap` when HOMEBREW_TAP_TOKEN is configured.
 on:
   push:
     tags: ["v*"]
@@ -32,11 +32,14 @@ jobs:
         run: |
           rustup target add ${{ matrix.target }}
           cargo build --release --locked --target ${{ matrix.target }}
+          codesign --force --sign - target/${{ matrix.target }}/release/overload
 
       - name: Check the binary
         run: |
           lipo -archs target/${{ matrix.target }}/release/overload
+          codesign --verify --verbose target/${{ matrix.target }}/release/overload
           if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            target/${{ matrix.target }}/release/overload --version
             target/${{ matrix.target }}/release/overload --help
           fi
 
@@ -64,6 +67,48 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Generate Homebrew formula
+        run: |
+          arm_sha=$(awk '{print $1}' dist/overload-aarch64-apple-darwin.tar.gz.sha256)
+          x86_sha=$(awk '{print $1}' dist/overload-x86_64-apple-darwin.tar.gz.sha256)
+          cat > dist/overload.rb <<EOF
+          class Overload < Formula
+            desc "macOS terminal tool to find and kill resource-hungry processes fast"
+            homepage "https://github.com/latreon/overload"
+            license "MIT"
+
+            head do
+              url "https://github.com/latreon/overload.git", branch: "main"
+              depends_on "rust" => :build
+            end
+
+            depends_on :macos
+
+            on_macos do
+              on_arm do
+                url "https://github.com/latreon/overload/releases/download/${GITHUB_REF_NAME}/overload-aarch64-apple-darwin.tar.gz"
+                sha256 "${arm_sha}"
+              end
+              on_intel do
+                url "https://github.com/latreon/overload/releases/download/${GITHUB_REF_NAME}/overload-x86_64-apple-darwin.tar.gz"
+                sha256 "${x86_sha}"
+              end
+            end
+
+            def install
+              if build.head?
+                system "cargo", "install", *std_cargo_args
+              else
+                bin.install "overload"
+              end
+            end
+
+            test do
+              assert_match "overload", shell_output("#{bin}/overload --help")
+            end
+          end
+          EOF
+
       - name: Create the release, or add the files to an existing one
         env:
           GH_TOKEN: ${{ github.token }}
@@ -74,3 +119,23 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" dist/* --generate-notes
           fi
+
+      - name: Sync latreon/homebrew-tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "HOMEBREW_TAP_TOKEN secret not configured; skipping automatic tap push (generated dist/overload.rb attached to release)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/latreon/homebrew-tap.git" tap
+          cp dist/overload.rb tap/Formula/overload.rb
+          cd tap
+          if git diff --quiet; then
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/overload.rb
+          git commit -m "chore: update overload to ${GITHUB_REF_NAME}"
+          git push origin HEAD

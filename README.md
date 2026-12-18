@@ -28,23 +28,29 @@ Update later with `brew upgrade overload`.
 
 ```bash
 overload                     # open the live list
+overload --top 5 --json      # top 5 CPU processes as JSON for scripts
 overload --port 3000         # what is listening on port 3000
 overload --kill-port 3000    # free port 3000 (fixes EADDRINUSE)
 overload --port 3000 --json  # same as --port, as JSON for scripts
 overload --kill node         # kill every process named node
+overload --version           # show version
 overload --help              # all options
 ```
 
-Open it, look at the red rows, select one and press `k`. That's it.
+Open it, look at the red rows, select one and press `x`. That's it.
 
 ### Port already in use?
 
 `Error: listen EADDRINUSE: address already in use :::3000`
 
 ```bash
-overload --port 3000         # see who holds it
-overload --kill-port 3000    # free it
+overload --port 3000             # see who holds it
+overload --kill-port 3000 3001   # free one or more ports (2.5s SIGKILL fallback)
 ```
+
+If another user or system daemon holds the port, `overload --port` detects the
+bound socket and tells you to retry with `sudo`. On ports `5000` and `7000`, it
+also flags macOS `ControlCenter` (AirPlay Receiver).
 
 For scripts, `--json` prints an array. It is `[]` when nothing listens:
 
@@ -66,17 +72,19 @@ It waits up to 2.5 seconds, so the `SIGKILL` fallback has time to run. Exit code
 
 | Key | Action |
 | --- | --- |
-| `j` `↓` / `↑` | Move down / up |
+| `j` `↓` / `k` `↑` | Move down / up |
 | `g` / `G` | Jump to top / bottom (`PgUp` / `PgDn` page) |
-| `/` | Filter by name (`Esc` clears, `Enter` keeps it) |
+| `i` / `Enter` | Inspect process command, binary, folder & group members (`x` kills selected helper) |
+| `/` | Smart filter by name, app group, `:port` (`:` lists all listeners), PID, or folder (`Ctrl+U` clears) |
 | `c` `m` `n` | Sort by CPU, memory or name |
 | `t` | Group an app's helper processes on or off |
 | `p` | Pin the row on top (press again to unpin) |
-| `space` | Mark a row (`Esc` clears all marks) |
-| `k` | Kill the row, or every marked row |
-| `K` | Kill only the busiest process of the row |
+| `space` | Mark a row (`Esc` clears filter, then marks) |
+| `x` | Kill the row, or every marked row |
+| `X` | Kill only the heaviest process of the row (by RAM under `m`, else CPU) |
+| `v` | Charts page: recent CPU and memory history |
 | `?` | Help with all keys and your recent kills |
-| `q` | Quit |
+| `q` / `Ctrl+C` | Quit |
 
 ## Features
 
@@ -124,25 +132,26 @@ shows a notification. It can alert again after it cools down.
 
 ### Kill the right thing
 
-- **Groups:** an app's helpers show as one row (`×20  Google Chrome`) with
-  combined CPU and memory. `k` kills the whole app, `K` only its busiest
-  process. Press `t` for one row per process.
-- **Batch kill:** mark rows with `space` (`●`), then press `k` once.
+- **Groups:** an app's helpers (including Safari `WebKit`, VS Code, and Cursor helpers) show as one row (`×20  Google Chrome`) with
+  combined CPU and memory. `x` kills the whole app, `X` only its heaviest
+  process. Press `Enter` or `i` to inspect individual helpers and kill a specific one, or `t` for one row per process.
+- **Batch kill:** mark rows with `space` (`●`), then press `x` once.
 - **Ports:** apps listening on a TCP port show it next to the name
-  (`node  :3000`).
+  (`node  :3000`). Filter with `/:3000` or `/:` to list every listening server.
+- **Charts:** press `v` for full-screen CPU and memory history sparklines.
 - **Clear feedback:** the list's top border shows `killing…`, then
   `✓ killed`. `?` lists your recent kills.
 
 ## Safety
 
 - System processes (WindowServer, kernel_task, launchd, securityd,
-  opendirectoryd, …) and every PID below 100 are grey and **can't be killed**.
-- A kill sends `SIGTERM` first and `SIGKILL` only if the app is still alive
+  opendirectoryd, ControlCenter, …), `overload` itself, and every PID below 100 are grey and **can't be killed**.
+- A kill sends `SIGTERM` first and `SIGKILL` only if the app is still alive (non-zombie)
   after 2 seconds.
-- Before that `SIGKILL`, overload checks the PID again. If macOS gave the
-  number to a new protected process in the meantime, nothing is sent.
-- Port lookup runs `/usr/sbin/lsof` with a hard timeout. If `lsof` hangs, ports
-  are simply not shown for that refresh and the screen never freezes.
+- Before that `SIGKILL`, overload re-queries the live OS process start time and name. If macOS recycled the
+  PID to a new or protected process in the meantime, nothing is sent.
+- Port lookup runs `/usr/sbin/lsof` on a non-blocking background worker with a hard timeout and child cleanup. If `lsof` hangs, ports
+  are simply not shown for that refresh and keyboard input never freezes.
 
 ## Requirements
 

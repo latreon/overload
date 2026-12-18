@@ -34,16 +34,16 @@ slow-ish and machine-dependent by design; don't mock them away.
 Data flows one way each 1500 ms tick, driven by the loop in `main.rs::run`:
 
 ```
-collector::snapshot()  → Vec<ProcRow>  (pid, name, cpu%, ram%, memory, disk/s, run time, state)
-        ↓ annotated with ports::ports_by_pid()
-ui::App::set_rows()    → filter → group → sort → keep order → pins → Vec<DisplayRow>
+collector::snapshot()  → Vec<ProcRow>  (pid, name, cpu%, ram%, memory, disk/s, run time, state, cwd, exe, cmd)
+        ↓ annotated with ports::PortWatcher::latest_and_refresh() (non-blocking background lsof)
+ui::App::set_rows()    → smart filter → group → sort → keep order → pins → Vec<DisplayRow>
         ↓ then history samples and heavy-app alerts (new_alerts → main::notify)
         ↓
-main::render()         → ratatui frame
-        ↑ keypresses
-ui::App::handle_key()  → Action::{None, Quit, Kill(pids, label)}
+main::render()         → ratatui frame (table, `v` charts, `Enter`/`i` inspector, `?` help)
+        ↑ keypresses (KeyEvent with KeyModifiers)
+ui::App::handle_key_event() → Action::{None, Quit, Kill(Vec<KillTarget>, label)}
         ↓
-killer::kill()         → SIGTERM now, SIGKILL after 2s on a detached thread
+killer::kill()         → SIGTERM now, live OS start-time + zombie check before SIGKILL after 2s
 ```
 
 Module responsibilities:
@@ -90,7 +90,7 @@ Module responsibilities:
 
 ## Release
 
-Version lives in `Cargo.toml` and must be mirrored in `Formula/overload.rb` (`url` tag + `sha256`
-of the GitHub tarball). Tag `v<version>`, then bump the formula and copy it to
-`Formula/overload.rb` in the tap repo `latreon/homebrew-tap`, which is what
-`brew install latreon/tap/overload` reads.
+Version lives in `Cargo.toml`. Tagging `v<version>` runs `.github/workflows/release.yml`, which
+builds and ad-hoc codesigns `aarch64-apple-darwin` and `x86_64-apple-darwin` release tarballs,
+generates the prebuilt `overload.rb` Homebrew formula, uploads assets to the GitHub Release, and
+automatically pushes `Formula/overload.rb` to `latreon/homebrew-tap` when `HOMEBREW_TAP_TOKEN` is set.
