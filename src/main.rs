@@ -974,10 +974,13 @@ fn cmd_kill_name(name: &str) -> bool {
     survivors.is_empty() && sent.len() == targets.len()
 }
 
-/// Take a process snapshot and annotate each row with its listening ports.
-fn snapshot_with_ports(collector: &mut Collector) -> Vec<collector::ProcRow> {
+/// Take a process snapshot and annotate each row with cached background ports.
+fn snapshot_with_watcher(
+    collector: &mut Collector,
+    port_watcher: &ports::PortWatcher,
+) -> Vec<collector::ProcRow> {
     let mut rows = collector.snapshot();
-    let port_map = ports::ports_by_pid();
+    let port_map = port_watcher.latest_and_refresh();
     for r in &mut rows {
         if let Some(p) = port_map.get(&r.pid) {
             r.ports = p.clone();
@@ -998,16 +1001,16 @@ fn run_tui() -> io::Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     let mut collector = Collector::new();
+    let port_watcher = ports::PortWatcher::new();
     let mut app = App::new();
 
     // sysinfo reports 0% CPU on the first read (it needs two samples spaced
-    // apart to compute deltas). Prime once, wait a beat, then take the real
-    // snapshot so the first frame is correctly sorted with the cursor on the
-    // hottest process — no need to scroll up after launch.
+    // apart to compute deltas). Prime once, wait a beat (while PortWatcher also
+    // finishes its initial lsof scan in parallel), then take the real snapshot.
     let _ = collector.snapshot();
     let _ = collector.system_stats();
     std::thread::sleep(Duration::from_millis(250));
-    app.set_rows(snapshot_with_ports(&mut collector));
+    app.set_rows(snapshot_with_watcher(&mut collector, &port_watcher));
     let mut stats = collector.system_stats();
     app.record_cpu(stats.cpu_pct);
     let mut last = Instant::now();
@@ -1015,6 +1018,7 @@ fn run_tui() -> io::Result<()> {
     let result = run(
         &mut terminal,
         &mut collector,
+        &port_watcher,
         &mut app,
         &mut stats,
         &mut last,
@@ -1027,6 +1031,7 @@ fn run_tui() -> io::Result<()> {
 fn run<B: Backend>(
     terminal: &mut Terminal<B>,
     collector: &mut Collector,
+    port_watcher: &ports::PortWatcher,
     app: &mut App,
     stats: &mut SysStats,
     last: &mut Instant,
@@ -1075,7 +1080,7 @@ fn run<B: Backend>(
 
         if last.elapsed() >= REFRESH {
             // set_rows rebuilds the view and keeps the cursor on the same row.
-            app.set_rows(snapshot_with_ports(collector));
+            app.set_rows(snapshot_with_watcher(collector, port_watcher));
             for label in app.new_alerts.drain(..) {
                 notify(&label);
             }

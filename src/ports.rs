@@ -4,9 +4,10 @@
 //! on, and to drive the `--port` / `--kill-port` command-line helpers.
 
 use std::collections::HashMap;
-use std::process::Command;
-use std::sync::mpsc;
-use std::time::Duration;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Absolute path to `lsof` on macOS. Hardcoded (rather than resolved via
 /// `PATH`) so a poisoned `PATH` can't trick us into running a rogue binary
@@ -68,36 +69,111 @@ pub fn parse_lsof(out: &str) -> Vec<Listener> {
     listeners
 }
 
-/// Run `lsof` with a hard timeout. The command runs on a worker thread whose
-/// `output()` call drains the pipe (so no large-output deadlock), and we wait
-/// on the result with [`LSOF_TIMEOUT`]. On timeout we return empty and let the
-/// orphaned `lsof` exit on its own — the UI never blocks waiting for it.
-fn run_lsof(args: &[&str]) -> Option<String> {
-    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let out = Command::new(LSOF_PATH)
-            .args(&owned)
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .ok();
-        let _ = tx.send(out);
+/// Run a binary with a hard timeout, draining stdout/stderr concurrently and
+/// explicitly killing + reaping the child on timeout so hung mounts never leak
+/// orphaned `lsof` processes.
+fn run_cmd_bounded(bin: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut stdout_pipe = child.stdout.take()?;
+    let mut stderr_pipe = child.stderr.take()?;
+
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
     });
-    rx.recv_timeout(LSOF_TIMEOUT).ok().flatten()
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_reader.join();
+                    let _ = err_reader.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_reader.join();
+                let _ = err_reader.join();
+                return None;
+            }
+        }
+    };
+
+    let stdout = out_reader.join().ok()?;
+    let stderr = err_reader.join().ok()?;
+    // `lsof` exits 1 with empty stderr when no sockets match; non-empty stderr
+    // with empty stdout indicates an actual `lsof` failure.
+    if !status.success() && !stderr.is_empty() && stdout.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&stdout).into_owned())
 }
 
-/// Map of pid → sorted listening ports for every listening TCP socket.
-pub fn ports_by_pid() -> HashMap<u32, Vec<u16>> {
-    let out = run_lsof(&["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"]).unwrap_or_default();
+fn run_lsof(args: &[&str]) -> Option<String> {
+    run_cmd_bounded(LSOF_PATH, args, LSOF_TIMEOUT)
+}
+
+fn try_ports_by_pid() -> Option<HashMap<u32, Vec<u16>>> {
+    let out = run_lsof(&["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"])?;
     let mut map: HashMap<u32, Vec<u16>> = HashMap::new();
-    // `parse_lsof` already dedupes (pid, port) pairs, so a plain push suffices.
-    for l in parse_lsof(&out) {
-        map.entry(l.pid).or_default().push(l.port);
+    for listener in parse_lsof(&out) {
+        map.entry(listener.pid).or_default().push(listener.port);
     }
-    for ports in map.values_mut() {
-        ports.sort_unstable();
+    for list in map.values_mut() {
+        list.sort_unstable();
     }
-    map
+    Some(map)
+}
+
+/// Non-blocking background `lsof` poller for the TUI: runs at most one `lsof`
+/// child at a time so slow or hung mounts never stall keyboard input.
+pub struct PortWatcher {
+    latest: Arc<Mutex<HashMap<u32, Vec<u16>>>>,
+    trigger: mpsc::SyncSender<()>,
+}
+
+impl PortWatcher {
+    pub fn new() -> Self {
+        let latest = Arc::new(Mutex::new(HashMap::new()));
+        let worker_latest = Arc::clone(&latest);
+        let (trigger, rx) = mpsc::sync_channel::<()>(1);
+        std::thread::spawn(move || {
+            while rx.recv().is_ok() {
+                if let Some(map) = try_ports_by_pid() {
+                    if let Ok(mut guard) = worker_latest.lock() {
+                        *guard = map;
+                    }
+                }
+            }
+        });
+        let _ = trigger.try_send(());
+        PortWatcher { latest, trigger }
+    }
+
+    /// Return the most recent port map immediately and trigger a background refresh.
+    pub fn latest_and_refresh(&self) -> HashMap<u32, Vec<u16>> {
+        let snapshot = self.latest.lock().map(|g| g.clone()).unwrap_or_default();
+        let _ = self.trigger.try_send(());
+        snapshot
+    }
 }
 
 /// Processes listening on a specific TCP port.
@@ -166,5 +242,31 @@ mod tests {
     fn ignores_unparseable_addresses() {
         let out = "p1\ncweird\nf3\nn*:notaport\n";
         assert!(parse_lsof(out).is_empty());
+    }
+
+    #[test]
+    fn bounded_runner_kills_hung_child_and_returns_none() {
+        let started = Instant::now();
+        let res = run_cmd_bounded("/bin/sleep", &["10"], Duration::from_millis(60));
+        assert_eq!(res, None);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "hung child must be killed promptly"
+        );
+    }
+
+    #[test]
+    fn bounded_runner_distinguishes_empty_match_from_stderr_failure() {
+        // Exit 1 with empty stderr (lsof "nothing listening") → Some("")
+        let empty = run_cmd_bounded("/bin/sh", &["-c", "exit 1"], Duration::from_secs(1));
+        assert_eq!(empty, Some(String::new()));
+
+        // Exit 1 with stderr and no stdout → None
+        let failed = run_cmd_bounded(
+            "/bin/sh",
+            &["-c", "echo 'fatal error' >&2; exit 1"],
+            Duration::from_secs(1),
+        );
+        assert_eq!(failed, None);
     }
 }
