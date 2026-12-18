@@ -86,8 +86,12 @@ pub struct DisplayRow {
 }
 
 /// Collapse a process name to its app group by trimming helper/parenthetical
-/// suffixes: "Google Chrome Helper (Renderer)" → "Google Chrome".
+/// suffixes and mapping common macOS multi-process helper families.
 pub fn app_group(name: &str) -> String {
+    if name.starts_with("com.apple.WebKit.") {
+        return "Safari (WebKit)".to_string();
+    }
+    let had_helper = name.contains(" Helper");
     let mut s = name;
     if let Some(i) = s.find(" Helper") {
         s = &s[..i];
@@ -95,7 +99,12 @@ pub fn app_group(name: &str) -> String {
     if let Some(i) = s.find(" (") {
         s = &s[..i];
     }
-    s.trim().to_string()
+    let base = s.trim();
+    match base {
+        "Code" if had_helper => "VS Code".to_string(),
+        "Cursor" if had_helper => "Cursor".to_string(),
+        other => other.to_string(),
+    }
 }
 
 pub struct App {
@@ -114,6 +123,8 @@ pub struct App {
     pub history: HashMap<String, VecDeque<f32>>,
     /// Global CPU usage history for the header sparkline (oldest→newest).
     pub cpu_history: VecDeque<f32>,
+    /// Global memory usage history for the charts page (oldest→newest).
+    pub mem_history: VecDeque<f32>,
     /// Rows the user has marked for batch kill, by display-row key.
     pub marked: HashSet<String>,
     /// Rows kept at the top of the list, by display-row key.
@@ -128,6 +139,7 @@ pub struct App {
     /// Recent confirmed kills, newest last.
     pub kill_log: VecDeque<(Instant, String)>,
     pub show_help: bool,
+    pub show_charts: bool,
 }
 
 impl App {
@@ -144,6 +156,7 @@ impl App {
             filtering: false,
             history: HashMap::new(),
             cpu_history: VecDeque::new(),
+            mem_history: VecDeque::new(),
             marked: HashSet::new(),
             pinned: HashSet::new(),
             sorted_keys: HashSet::new(),
@@ -152,14 +165,20 @@ impl App {
             new_alerts: Vec::new(),
             kill_log: VecDeque::new(),
             show_help: false,
+            show_charts: false,
         }
     }
 
-    /// Record one global CPU sample for the header sparkline.
-    pub fn record_cpu(&mut self, cpu_pct: f32) {
-        self.cpu_history.push_back(cpu_pct);
-        while self.cpu_history.len() > HISTORY_LEN {
-            self.cpu_history.pop_front();
+    /// Record one global CPU and memory sample for the sparklines and charts page.
+    pub fn record_stats(&mut self, cpu_pct: f32, mem_pct: f32) {
+        for (history, value) in [
+            (&mut self.cpu_history, cpu_pct),
+            (&mut self.mem_history, mem_pct),
+        ] {
+            history.push_back(value);
+            while history.len() > HISTORY_LEN {
+                history.pop_front();
+            }
         }
     }
 
@@ -437,6 +456,18 @@ impl App {
             }
             return Action::None;
         }
+        if self.show_charts {
+            if mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
+                return Action::None;
+            }
+            match code {
+                KeyCode::Char('q') => return Action::Quit,
+                KeyCode::Char('v') | KeyCode::Esc => self.show_charts = false,
+                KeyCode::Char('?') => self.show_help = true,
+                _ => {}
+            }
+            return Action::None;
+        }
         if mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
             return Action::None;
         }
@@ -520,6 +551,10 @@ impl App {
             }
             KeyCode::Char('?') => {
                 self.show_help = true;
+                Action::None
+            }
+            KeyCode::Char('v') => {
+                self.show_charts = true;
                 Action::None
             }
             KeyCode::Char('p') => {
@@ -1005,6 +1040,36 @@ mod tests {
         a.set_rows(vec![row(8982, "node", 50.0)]);
         assert!(a.marked.is_empty(), "exited process mark pruned");
         assert!(a.pinned.is_empty(), "exited process pin pruned");
+    }
+
+    #[test]
+    fn v_toggles_charts_view_and_esc_returns_to_table() {
+        let mut a = app_with(vec![row(8981, "python", 99.0)]);
+        assert!(!a.show_charts);
+        a.handle_key(KeyCode::Char('v'));
+        assert!(a.show_charts);
+        assert_eq!(a.handle_key(KeyCode::Esc), Action::None);
+        assert!(!a.show_charts);
+        a.handle_key(KeyCode::Char('v'));
+        assert_eq!(a.handle_key(KeyCode::Char('q')), Action::Quit);
+    }
+
+    #[test]
+    fn record_stats_caps_cpu_and_memory_ring_buffers() {
+        let mut a = App::new();
+        for i in 0..(HISTORY_LEN + 10) {
+            a.record_stats(i as f32, (i * 2) as f32);
+        }
+        assert_eq!(a.cpu_history.len(), HISTORY_LEN);
+        assert_eq!(a.mem_history.len(), HISTORY_LEN);
+    }
+
+    #[test]
+    fn app_group_maps_macos_webkit_vscode_and_cursor_helpers() {
+        assert_eq!(app_group("com.apple.WebKit.WebContent"), "Safari (WebKit)");
+        assert_eq!(app_group("Code Helper (Renderer)"), "VS Code");
+        assert_eq!(app_group("Cursor Helper (Plugin)"), "Cursor");
+        assert_eq!(app_group("Google Chrome Helper (GPU)"), "Google Chrome");
     }
 
     #[test]

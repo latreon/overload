@@ -13,7 +13,7 @@ use crossterm::terminal::{
 };
 use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
 use ratatui::prelude::*;
-use ratatui::widgets::{Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Table};
+use ratatui::widgets::{Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Sparkline, Table};
 use std::collections::VecDeque;
 use std::io::{self, stdout};
 use std::process::{Command, Stdio};
@@ -32,7 +32,7 @@ const FOLDER_TABLE: u16 = 160;
 const FOLDER_WIDTH: u16 = 24;
 /// Name column width on wide screens, so the detail columns get the space.
 const NAME_WIDTH: u16 = 24;
-const HELP: &str = " j/k/↑↓ move · / filter · c m n sort · t group · space mark · p pin · x kill · X kill one · ? help · q quit ";
+const HELP: &str = " j/k/↑↓ move · / filter · c m n sort · t group · space mark · p pin · x kill · X kill one · v charts · ? help · q quit ";
 /// Key bar for narrow terminals, where `HELP` would be cut off.
 const SHORT_HELP: &str = " j/k/↑↓ move · / filter · c m n sort · x kill · ? all keys · q quit ";
 
@@ -145,7 +145,7 @@ fn why_slow(app: &App, stats: &SysStats) -> Option<String> {
         .iter()
         .filter(|d| !d.protected)
         .max_by(|a, b| a.cpu_pct.total_cmp(&b.cpu_pct));
-    if let Some(d) = busiest.filter(|d| d.cpu_pct >= 25.0) {
+    if let Some(d) = busiest.filter(|d| d.cpu_pct >= 50.0) {
         reasons.push(format!("{} uses {:.0}% CPU", d.label, d.cpu_pct));
     }
     if stats.mem_pct >= 80.0 {
@@ -197,6 +197,14 @@ fn tile(title: String, lines: Vec<Line<'_>>) -> Paragraph<'_> {
 fn render(frame: &mut Frame, app: &App, stats: &SysStats) {
     let area = frame.area();
     let dim = Style::default().fg(Color::DarkGray);
+
+    if app.show_charts {
+        render_charts(frame, app, stats, area);
+        if app.show_help {
+            render_help(frame, app, area);
+        }
+        return;
+    }
 
     let chunks = Layout::vertical([
         Constraint::Length(4), // stat tiles
@@ -646,6 +654,39 @@ fn render(frame: &mut Frame, app: &App, stats: &SysStats) {
     }
 }
 
+/// Full-screen page with the recent CPU and memory history.
+fn render_charts(frame: &mut Frame, app: &App, stats: &SysStats, area: Rect) {
+    let dim = Style::default().fg(Color::DarkGray);
+    let halves = Layout::vertical([Constraint::Ratio(1, 2); 2]).split(area);
+    let charts = [
+        ("CPU", &app.cpu_history, stats.cpu_pct, Color::Cyan),
+        ("MEMORY", &app.mem_history, stats.mem_pct, Color::Magenta),
+    ];
+    for (half, (name, history, now, color)) in halves.iter().zip(charts) {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(dim)
+            .title(format!(" {name} · now {now:.0}% "))
+            .title_bottom(Span::styled(" 0-100% · v / esc back · q quit ", dim));
+        let samples: Vec<u64> = history
+            .iter()
+            .skip(
+                history
+                    .len()
+                    .saturating_sub(half.width.saturating_sub(2) as usize),
+            )
+            .map(|pct| pct.clamp(0.0, 100.0).round() as u64)
+            .collect();
+        let sparkline = Sparkline::default()
+            .block(block)
+            .data(samples)
+            .max(100)
+            .style(Style::default().fg(color));
+        frame.render_widget(sparkline, *half);
+    }
+}
+
 /// Centered popup with every key and the recent kills.
 fn render_help(frame: &mut Frame, app: &App, area: Rect) {
     let keys = [
@@ -658,6 +699,7 @@ fn render_help(frame: &mut Frame, app: &App, area: Rect) {
         ("p", "pin the row on top"),
         ("x", "kill the row or all marked rows"),
         ("X", "kill only the heaviest process of the row"),
+        ("v", "charts page: CPU and memory history"),
         ("?", "show this help"),
         ("q / ^C", "quit"),
     ];
@@ -887,7 +929,7 @@ TUI KEYS:
     j/k / ↑↓  move      g / G   top / bottom     / filter
     c m n     sort      t       group helpers    space mark
     p         pin       x       kill             X kill heaviest only
-    ?         help      q / ^C  quit";
+    v         charts    ?       help             q / ^C quit";
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -1207,7 +1249,7 @@ fn run_tui() -> io::Result<()> {
     std::thread::sleep(Duration::from_millis(250));
     app.set_rows(snapshot_with_watcher(&mut collector, &port_watcher));
     let mut stats = collector.system_stats();
-    app.record_cpu(stats.cpu_pct);
+    app.record_stats(stats.cpu_pct, stats.mem_pct);
     let mut last = Instant::now();
 
     let result = run(
@@ -1231,11 +1273,15 @@ fn run<B: Backend>(
     stats: &mut SysStats,
     last: &mut Instant,
 ) -> io::Result<()> {
+    let mut dirty = true;
     loop {
         if TERM_REQUESTED.load(Ordering::Relaxed) {
             return Ok(());
         }
-        terminal.draw(|f| render(f, app, stats))?;
+        if dirty {
+            terminal.draw(|f| render(f, app, stats))?;
+            dirty = false;
+        }
 
         let has_event = match event::poll(Duration::from_millis(200)) {
             Ok(ready) => ready,
@@ -1247,8 +1293,9 @@ fn run<B: Backend>(
         }
 
         if has_event {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == event::KeyEventKind::Press {
+            match event::read()? {
+                Event::Key(key) if key.kind == event::KeyEventKind::Press => {
+                    dirty = true;
                     match app.handle_key_event(key) {
                         Action::Quit => return Ok(()),
                         Action::Kill(targets, label) => {
@@ -1270,6 +1317,8 @@ fn run<B: Backend>(
                         Action::None => {}
                     }
                 }
+                Event::Resize(_, _) => dirty = true,
+                _ => {}
             }
         }
 
@@ -1280,8 +1329,9 @@ fn run<B: Backend>(
                 notify(&label);
             }
             *stats = collector.system_stats();
-            app.record_cpu(stats.cpu_pct);
+            app.record_stats(stats.cpu_pct, stats.mem_pct);
             *last = Instant::now();
+            dirty = true;
         }
     }
 }
@@ -1601,6 +1651,18 @@ mod tests {
         app.set_rows(vec![proc(5000, "node", 10.0, 1.0)]);
         assert!(rendered_text(&app, 80, 12).contains("? all keys"));
         assert!(rendered_text(&app, 160, 12).contains("X kill one"));
+        assert!(rendered_text(&app, 160, 12).contains("v charts"));
+    }
+
+    #[test]
+    fn render_charts_displays_cpu_and_memory_panels() {
+        let mut app = App::new();
+        app.record_stats(42.0, 68.0);
+        app.show_charts = true;
+        let text = rendered_text(&app, 80, 12);
+        assert!(text.contains("CPU · now 78%"));
+        assert!(text.contains("MEMORY · now 61%"));
+        assert!(text.contains("v / esc back"));
     }
 
     #[test]
