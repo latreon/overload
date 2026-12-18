@@ -770,6 +770,8 @@ impl Drop for TerminalGuard {
 enum Cmd {
     Tui,
     Help,
+    Version,
+    Top { limit: usize, json: bool },
     Port(u16),
     PortJson(u16),
     KillPort(Vec<u16>),
@@ -784,14 +786,54 @@ fn parse_port_num(raw: &str) -> Result<u16, String> {
     }
 }
 
+fn parse_top_args(rest: &[String]) -> Cmd {
+    let mut limit: Option<usize> = None;
+    let mut json = false;
+    for arg in rest {
+        if arg == "--json" && !json {
+            json = true;
+        } else if limit.is_none() && !arg.starts_with('-') {
+            match arg.parse::<usize>() {
+                Ok(n) if n > 0 => limit = Some(n),
+                _ => return Cmd::Error(format!("invalid top count: {arg}")),
+            }
+        } else {
+            return Cmd::Error(format!("unknown argument: {arg}"));
+        }
+    }
+    Cmd::Top {
+        limit: limit.unwrap_or(10),
+        json,
+    }
+}
+
 fn parse_args(args: &[String]) -> Cmd {
     match args.first().map(String::as_str) {
         None => Cmd::Tui,
-        Some("-h") | Some("--help") => Cmd::Help,
-        Some("--json") if args.get(1).map(String::as_str) == Some("--port") => {
+        Some("-h") | Some("--help") => {
+            if let Some(extra) = args.get(1) {
+                Cmd::Error(format!("unknown argument: {extra}"))
+            } else {
+                Cmd::Help
+            }
+        }
+        Some("-V") | Some("--version") => {
+            if let Some(extra) = args.get(1) {
+                Cmd::Error(format!("unknown argument: {extra}"))
+            } else {
+                Cmd::Version
+            }
+        }
+        Some("--json")
+            if matches!(
+                args.get(1).map(String::as_str),
+                Some("--port") | Some("--top")
+            ) =>
+        {
             let reordered: Vec<String> = [&args[1..], &args[..1]].concat();
             parse_args(&reordered)
         }
+        Some("--top") => parse_top_args(&args[1..]),
         Some("--port") => {
             let Some(raw) = args.get(1) else {
                 return Cmd::Error("--port needs a port number".to_string());
@@ -819,8 +861,9 @@ fn parse_args(args: &[String]) -> Cmd {
             }
             Cmd::KillPort(ports)
         }
-        Some("--kill") => match args.get(1) {
-            Some(name) if !name.trim().is_empty() => Cmd::KillName(name.trim().to_string()),
+        Some("--kill") => match (args.get(1), args.get(2)) {
+            (_, Some(extra)) => Cmd::Error(format!("unknown argument: {extra}")),
+            (Some(name), None) if !name.trim().is_empty() => Cmd::KillName(name.trim().to_string()),
             _ => Cmd::Error("--kill needs a process or app name".to_string()),
         },
         Some(other) => Cmd::Error(format!("unknown argument: {other}")),
@@ -830,14 +873,14 @@ fn parse_args(args: &[String]) -> Cmd {
 const USAGE: &str = "overload — find and kill resource-hungry processes
 
 USAGE:
-    overload                 Launch the interactive TUI
-    overload --port <N>      Show what is listening on TCP port N
-    overload --port <N> --json
-                             Same, as a JSON array for scripts
-    overload --kill-port <N> Kill whatever is listening on TCP port N
-    overload --kill <name>   Kill every process with that name (case-insensitive),
-                             including an app's helpers: --kill \"Google Chrome\"
-    overload --help          Show this help
+    overload                       Launch the interactive TUI
+    overload --top [N] [--json]    Show top N processes by CPU (default 10)
+    overload --port <N> [--json]   Show what is listening on TCP port N
+    overload --kill-port <N>...    Kill whatever is listening on TCP port(s) N
+    overload --kill <name>         Kill every process with that name (case-insensitive),
+                                   including an app's helpers: --kill \"Google Chrome\"
+    overload --version             Show version
+    overload --help                Show this help
 
 TUI KEYS:
     j / ↑ ↓   move      g / G   top / bottom     / filter
@@ -850,6 +893,14 @@ fn main() -> io::Result<()> {
     match parse_args(&args) {
         Cmd::Help => {
             println!("{USAGE}");
+            Ok(())
+        }
+        Cmd::Version => {
+            println!("overload {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Cmd::Top { limit, json } => {
+            cmd_top(limit, json);
             Ok(())
         }
         Cmd::Port(p) => {
@@ -945,6 +996,65 @@ fn listeners_json(listeners: &[ports::Listener]) -> String {
         })
         .collect();
     format!("[{}]", items.join(","))
+}
+
+fn top_json(rows: &[collector::ProcRow]) -> String {
+    let items: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let ports_str = row
+                .ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let group = ui::app_group(&row.name);
+            format!(
+                r#"{{"pid":{},"name":"{}","group":"{}","cpu_pct":{:.1},"ram_pct":{:.1},"mem_bytes":{},"ports":[{}],"cwd":"{}"}}"#,
+                row.pid,
+                json_escape(&row.name),
+                json_escape(&group),
+                row.cpu_pct,
+                row.ram_pct,
+                row.mem_bytes,
+                ports_str,
+                json_escape(&row.cwd),
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+fn cmd_top(limit: usize, json: bool) {
+    let mut collector = Collector::new();
+    let _ = collector.snapshot();
+    std::thread::sleep(Duration::from_millis(250));
+    let mut rows = collector.snapshot();
+    let port_map = ports::ports_by_pid();
+    for row in &mut rows {
+        if let Some(p) = port_map.get(&row.pid) {
+            row.ports = p.clone();
+        }
+    }
+    rows.truncate(limit);
+    if json {
+        println!("{}", top_json(&rows));
+        return;
+    }
+    println!(
+        "{:>7}  {:>6}  {:>5}  {:>8}  NAME",
+        "PID", "CPU%", "RAM%", "MEM"
+    );
+    for row in rows {
+        println!(
+            "{:>7}  {:>5.1}%  {:>4.1}%  {:>8}  {}",
+            row.pid,
+            row.cpu_pct,
+            row.ram_pct,
+            format_bytes(row.mem_bytes),
+            row.name
+        );
+    }
 }
 
 fn json_escape(text: &str) -> String {
@@ -1223,6 +1333,29 @@ mod tests {
         assert_eq!(parse_args(&args(&[])), Cmd::Tui);
         assert_eq!(parse_args(&args(&["--help"])), Cmd::Help);
         assert_eq!(parse_args(&args(&["-h"])), Cmd::Help);
+        assert_eq!(parse_args(&args(&["--version"])), Cmd::Version);
+        assert_eq!(parse_args(&args(&["-V"])), Cmd::Version);
+        assert_eq!(
+            parse_args(&args(&["--top"])),
+            Cmd::Top {
+                limit: 10,
+                json: false
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["--top", "5", "--json"])),
+            Cmd::Top {
+                limit: 5,
+                json: true
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["--json", "--top", "3"])),
+            Cmd::Top {
+                limit: 3,
+                json: true
+            }
+        );
         assert_eq!(parse_args(&args(&["--port", "3000"])), Cmd::Port(3000));
         assert_eq!(
             parse_args(&args(&["--kill-port", "8080"])),
@@ -1317,6 +1450,36 @@ mod tests {
             Cmd::Error(_)
         ));
         assert!(matches!(parse_args(&args(&["--bogus"])), Cmd::Error(_)));
+        assert!(matches!(
+            parse_args(&args(&["--version", "extra"])),
+            Cmd::Error(_)
+        ));
+        assert!(matches!(
+            parse_args(&args(&["--help", "extra"])),
+            Cmd::Error(_)
+        ));
+        assert!(matches!(
+            parse_args(&args(&["--kill", "node", "extra"])),
+            Cmd::Error(_)
+        ));
+        assert!(matches!(
+            parse_args(&args(&["--port", "3000", "--json", "extra"])),
+            Cmd::Error(_)
+        ));
+        assert!(matches!(parse_args(&args(&["--top", "0"])), Cmd::Error(_)));
+    }
+
+    #[test]
+    fn top_json_serializes_rows_cleanly() {
+        let mut row = proc(4242, "Google Chrome Helper (Renderer)", 37.5, 2.4);
+        row.mem_bytes = 1048576;
+        row.ports = vec![3000, 8080];
+        row.cwd = "~/work/app".to_string();
+        let out = top_json(&[row]);
+        assert!(out.contains(r#""pid":4242"#));
+        assert!(out.contains(r#""group":"Google Chrome""#));
+        assert!(out.contains(r#""ports":[3000,8080]"#));
+        assert!(out.contains(r#""cwd":"~/work/app""#));
     }
 
     #[test]

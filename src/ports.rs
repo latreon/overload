@@ -157,6 +157,11 @@ fn try_ports_by_pid() -> Option<HashMap<u32, Vec<u16>>> {
     Some(map)
 }
 
+/// Map of pid → sorted listening ports for every listening TCP socket.
+pub fn ports_by_pid() -> HashMap<u32, Vec<u16>> {
+    try_ports_by_pid().unwrap_or_default()
+}
+
 /// Non-blocking background `lsof` poller for the TUI: runs at most one `lsof`
 /// child at a time so slow or hung mounts never stall keyboard input.
 pub struct PortWatcher {
