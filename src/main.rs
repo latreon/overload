@@ -1017,13 +1017,13 @@ fn run<B: Backend>(
                 if key.kind == event::KeyEventKind::Press {
                     match app.handle_key(key.code) {
                         Action::Quit => return Ok(()),
-                        Action::Kill(pids, label) => {
-                            // Kill every pid in the row; register those accepted.
+                        Action::Kill(targets, label) => {
+                            // Kill every target with its real OS process name; register accepted pids.
                             let mut killed = Vec::new();
                             let mut last_err = None;
-                            for pid in &pids {
-                                match killer::kill(*pid, &label) {
-                                    Ok(()) => killed.push(*pid),
+                            for target in &targets {
+                                match killer::kill(target.pid, &target.name) {
+                                    Ok(()) => killed.push(target.pid),
                                     Err(e) => last_err = Some(e),
                                 }
                             }
