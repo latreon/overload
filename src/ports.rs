@@ -4,7 +4,8 @@
 //! on, and to drive the `--port` / `--kill-port` command-line helpers.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
+use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -129,6 +130,19 @@ fn run_cmd_bounded(bin: &str, args: &[&str], timeout: Duration) -> Option<String
 
 fn run_lsof(args: &[&str]) -> Option<String> {
     run_cmd_bounded(LSOF_PATH, args, LSOF_TIMEOUT)
+}
+
+/// True if `port` cannot be bound on localhost/unspecified because another
+/// socket already holds it (detects root/other-user listeners invisible to
+/// unprivileged `lsof`).
+pub fn is_port_bound_locally(port: u16) -> bool {
+    let v4_loop = TcpListener::bind((Ipv4Addr::LOCALHOST, port));
+    let v4_any = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port));
+    let v6_loop = TcpListener::bind((Ipv6Addr::LOCALHOST, port));
+    let v6_any = TcpListener::bind((Ipv6Addr::UNSPECIFIED, port));
+    [v4_loop, v4_any, v6_loop, v6_any]
+        .into_iter()
+        .any(|res| matches!(res, Err(ref e) if e.kind() == ErrorKind::AddrInUse))
 }
 
 fn try_ports_by_pid() -> Option<HashMap<u32, Vec<u16>>> {
@@ -268,5 +282,13 @@ mod tests {
             Duration::from_secs(1),
         );
         assert_eq!(failed, None);
+    }
+
+    #[test]
+    fn detects_locally_bound_tcp_port() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(is_port_bound_locally(port));
+        drop(listener);
     }
 }

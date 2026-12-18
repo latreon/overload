@@ -772,9 +772,16 @@ enum Cmd {
     Help,
     Port(u16),
     PortJson(u16),
-    KillPort(u16),
+    KillPort(Vec<u16>),
     KillName(String),
     Error(String),
+}
+
+fn parse_port_num(raw: &str) -> Result<u16, String> {
+    match raw.parse::<u16>() {
+        Ok(p) if p > 0 => Ok(p),
+        _ => Err(format!("invalid port: {raw}")),
+    }
 }
 
 fn parse_args(args: &[String]) -> Cmd {
@@ -785,25 +792,32 @@ fn parse_args(args: &[String]) -> Cmd {
             let reordered: Vec<String> = [&args[1..], &args[..1]].concat();
             parse_args(&reordered)
         }
-        Some("--port") | Some("--kill-port") => {
-            let flag = &args[0];
+        Some("--port") => {
             let Some(raw) = args.get(1) else {
-                return Cmd::Error(format!("{flag} needs a port number"));
+                return Cmd::Error("--port needs a port number".to_string());
             };
-            match raw.parse::<u16>() {
-                Ok(p) if p > 0 => {
-                    if flag != "--port" {
-                        Cmd::KillPort(p)
-                    } else {
-                        match args.get(2).map(String::as_str) {
-                            None => Cmd::Port(p),
-                            Some("--json") => Cmd::PortJson(p),
-                            Some(other) => Cmd::Error(format!("unknown argument: {other}")),
-                        }
-                    }
-                }
-                _ => Cmd::Error(format!("invalid port: {raw}")),
+            match parse_port_num(raw) {
+                Ok(p) => match args.get(2).map(String::as_str) {
+                    None => Cmd::Port(p),
+                    Some("--json") if args.len() == 3 => Cmd::PortJson(p),
+                    Some("--json") => Cmd::Error(format!("unknown argument: {}", args[3])),
+                    Some(other) => Cmd::Error(format!("unknown argument: {other}")),
+                },
+                Err(msg) => Cmd::Error(msg),
             }
+        }
+        Some("--kill-port") => {
+            if args.len() < 2 {
+                return Cmd::Error("--kill-port needs at least one port number".to_string());
+            }
+            let mut ports = Vec::with_capacity(args.len() - 1);
+            for raw in &args[1..] {
+                match parse_port_num(raw) {
+                    Ok(p) => ports.push(p),
+                    Err(msg) => return Cmd::Error(msg),
+                }
+            }
+            Cmd::KillPort(ports)
         }
         Some("--kill") => match args.get(1) {
             Some(name) if !name.trim().is_empty() => Cmd::KillName(name.trim().to_string()),
@@ -839,15 +853,26 @@ fn main() -> io::Result<()> {
             Ok(())
         }
         Cmd::Port(p) => {
-            cmd_port(p);
+            if !cmd_port(p) {
+                std::process::exit(1);
+            }
             Ok(())
         }
         Cmd::PortJson(p) => {
-            println!("{}", listeners_json(&listeners_on(p)));
+            let listeners = listeners_on(p);
+            if listeners.is_empty() && ports::is_port_bound_locally(p) {
+                eprintln!(
+                    "overload: port {p} is in use by another user or system daemon (try: sudo overload --port {p} --json)"
+                );
+                std::process::exit(1);
+            }
+            println!("{}", listeners_json(&listeners));
             Ok(())
         }
-        Cmd::KillPort(p) => {
-            cmd_kill_port(p);
+        Cmd::KillPort(ports) => {
+            if !cmd_kill_port(&ports) {
+                std::process::exit(1);
+            }
             Ok(())
         }
         Cmd::KillName(name) => {
@@ -873,17 +898,37 @@ fn listeners_on(port: u16) -> Vec<ports::Listener> {
     })
 }
 
+fn control_center_hint(port: u16, command: &str) -> Option<&'static str> {
+    if command == "ControlCenter" && matches!(port, 5000 | 7000) {
+        Some("macOS AirPlay Receiver — disable in System Settings > General > AirDrop & Handoff")
+    } else {
+        None
+    }
+}
+
 /// `--port N`: print the processes listening on a port.
-fn cmd_port(port: u16) {
+/// Returns `false` when the port is bound by another user/system daemon invisible to unprivileged `lsof`.
+fn cmd_port(port: u16) -> bool {
     let listeners = listeners_on(port);
     if listeners.is_empty() {
+        if ports::is_port_bound_locally(port) {
+            eprintln!(
+                "port {port} is in use by another user or system daemon (try: sudo overload --port {port})"
+            );
+            return false;
+        }
         println!("nothing is listening on port {port}");
-        return;
+        return true;
     }
     println!("port {port}:");
     for l in listeners {
-        println!("  {:>7}  {}", l.pid, l.command);
+        if let Some(hint) = control_center_hint(port, &l.command) {
+            println!("  {:>7}  {} ({hint})", l.pid, l.command);
+        } else {
+            println!("  {:>7}  {}", l.pid, l.command);
+        }
     }
+    true
 }
 
 /// Listeners as a JSON array: `[{"pid":1,"command":"node","port":3000}]`.
@@ -915,19 +960,69 @@ fn json_escape(text: &str) -> String {
     escaped
 }
 
-/// `--kill-port N`: kill whatever is listening on a port.
-fn cmd_kill_port(port: u16) {
-    let listeners = listeners_on(port);
-    if listeners.is_empty() {
-        println!("nothing is listening on port {port}");
-        return;
+/// Wait up to 2.5s so the background 2s `SIGKILL` escalation thread can finish,
+/// then print and return any processes that are still alive.
+fn wait_for_termination(sent: &[(u32, String)]) -> Vec<(u32, String)> {
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < deadline && sent.iter().any(|(pid, _)| killer::is_alive(*pid)) {
+        std::thread::sleep(Duration::from_millis(100));
     }
-    for l in listeners {
-        match killer::kill(l.pid, &l.command) {
-            Ok(()) => println!("killed {} ({}) on port {port}", l.command, l.pid),
-            Err(e) => println!("could not kill {} ({}): {e:?}", l.command, l.pid),
+    let survivors: Vec<(u32, String)> = sent
+        .iter()
+        .filter(|(pid, _)| killer::is_alive(*pid))
+        .cloned()
+        .collect();
+    for (pid, name) in &survivors {
+        println!("still running: {name} ({pid})");
+    }
+    survivors
+}
+
+/// `--kill-port N [N2 ...]`: kill whatever is listening on one or more ports.
+/// Returns `false` if any port had no visible listener, failed to kill, or survived.
+fn cmd_kill_port(ports_to_kill: &[u16]) -> bool {
+    let mut all_ok = true;
+    let mut sent: Vec<(u32, String)> = Vec::new();
+    let mut seen_pids = std::collections::HashSet::new();
+
+    for &port in ports_to_kill {
+        let listeners = listeners_on(port);
+        if listeners.is_empty() {
+            if ports::is_port_bound_locally(port) {
+                eprintln!(
+                    "port {port} is in use by another user or system daemon (try: sudo overload --kill-port {port})"
+                );
+            } else {
+                println!("nothing is listening on port {port}");
+            }
+            all_ok = false;
+            continue;
+        }
+        for l in listeners {
+            if !seen_pids.insert(l.pid) {
+                continue;
+            }
+            match killer::kill(l.pid, &l.command) {
+                Ok(()) => {
+                    println!("killed {} ({}) on port {port}", l.command, l.pid);
+                    sent.push((l.pid, l.command));
+                }
+                Err(e) => {
+                    if let Some(hint) = control_center_hint(port, &l.command) {
+                        println!("could not kill {} ({}): {e:?} ({hint})", l.command, l.pid);
+                    } else {
+                        println!("could not kill {} ({}): {e:?}", l.command, l.pid);
+                    }
+                    all_ok = false;
+                }
+            }
         }
     }
+
+    if !sent.is_empty() && !wait_for_termination(&sent).is_empty() {
+        all_ok = false;
+    }
+    all_ok
 }
 
 /// True when a process is called `wanted` (lowercase), or is a helper of the app called that.
@@ -954,23 +1049,12 @@ fn cmd_kill_name(name: &str) -> bool {
         match killer::kill(row.pid, &row.name) {
             Ok(()) => {
                 println!("killed {} ({})", row.name, row.pid);
-                sent.push(row);
+                sent.push((row.pid, row.name.clone()));
             }
             Err(e) => println!("could not kill {} ({}): {e:?}", row.name, row.pid),
         }
     }
-    // The SIGKILL fallback runs on a thread 2s after SIGTERM, so stay alive until it has run.
-    let deadline = Instant::now() + Duration::from_millis(2500);
-    while Instant::now() < deadline && sent.iter().any(|row| killer::is_alive(row.pid)) {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let survivors: Vec<_> = sent
-        .iter()
-        .filter(|row| killer::is_alive(row.pid))
-        .collect();
-    for row in &survivors {
-        println!("still running: {} ({})", row.name, row.pid);
-    }
+    let survivors = wait_for_termination(&sent);
     survivors.is_empty() && sent.len() == targets.len()
 }
 
@@ -1142,8 +1226,20 @@ mod tests {
         assert_eq!(parse_args(&args(&["--port", "3000"])), Cmd::Port(3000));
         assert_eq!(
             parse_args(&args(&["--kill-port", "8080"])),
-            Cmd::KillPort(8080)
+            Cmd::KillPort(vec![8080])
         );
+        assert_eq!(
+            parse_args(&args(&["--kill-port", "3000", "3001"])),
+            Cmd::KillPort(vec![3000, 3001])
+        );
+    }
+
+    #[test]
+    fn control_center_hint_flags_airplay_ports() {
+        assert!(control_center_hint(5000, "ControlCenter").is_some());
+        assert!(control_center_hint(7000, "ControlCenter").is_some());
+        assert!(control_center_hint(3000, "ControlCenter").is_none());
+        assert!(control_center_hint(5000, "python").is_none());
     }
 
     #[test]
