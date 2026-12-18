@@ -1,16 +1,32 @@
 class Overload < Formula
   desc "macOS terminal tool to find and kill resource-hungry processes fast"
   homepage "https://github.com/latreon/overload"
-  url "https://github.com/latreon/overload/archive/refs/tags/v0.5.0.tar.gz"
-  sha256 "8ec798bcb6a62aa7fbb0c405ecffe7ce249627b5c136bd9383833e3cdf6d2852"
   license "MIT"
-  head "https://github.com/latreon/overload.git", branch: "main"
 
-  depends_on "rust" => :build
+  head do
+    url "https://github.com/latreon/overload.git", branch: "main"
+    depends_on "rust" => :build
+  end
+
   depends_on :macos
 
+  on_macos do
+    on_arm do
+      url "https://github.com/latreon/overload/releases/download/v0.5.0/overload-aarch64-apple-darwin.tar.gz"
+      sha256 "c3b313b461d62aac4fe38ec968e298ddc981886b3b8ecda562cd9ac17e2cb508"
+    end
+    on_intel do
+      url "https://github.com/latreon/overload/releases/download/v0.5.0/overload-x86_64-apple-darwin.tar.gz"
+      sha256 "1993b266012c28fbf84c9bd15acac6976121ae86a8f8188dbbcd4f39e6d41eeb"
+    end
+  end
+
   def install
-    system "cargo", "install", *std_cargo_args
+    if build.head?
+      system "cargo", "install", *std_cargo_args
+    else
+      bin.install "overload"
+    end
   end
 
   test do
