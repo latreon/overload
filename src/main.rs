@@ -5,7 +5,7 @@ mod ports;
 mod ui;
 
 use crate::collector::{Collector, SysStats};
-use crate::ui::{Action, App, Sort, ALERT_CPU, HISTORY_LEN};
+use crate::ui::{Action, App, Sort, StatusKind, ALERT_CPU, HISTORY_LEN};
 use crossterm::event::{self, Event};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -13,7 +13,7 @@ use crossterm::terminal::{
 };
 use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
 use ratatui::prelude::*;
-use ratatui::widgets::{Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Table};
+use ratatui::widgets::{Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Sparkline, Table};
 use std::collections::VecDeque;
 use std::io::{self, stdout};
 use std::process::{Command, Stdio};
@@ -32,22 +32,19 @@ const FOLDER_TABLE: u16 = 160;
 const FOLDER_WIDTH: u16 = 24;
 /// Name column width on wide screens, so the detail columns get the space.
 const NAME_WIDTH: u16 = 24;
-const HELP: &str = " j/↑↓ move · / filter · c m n sort · t group · space mark · p pin · k kill · K kill one · ? help · q quit ";
+const HELP: &str = " j/k/↑↓ move · / filter · c m n sort · t group · space mark · p pin · x kill · X kill one · v charts · ? help · q quit ";
 /// Key bar for narrow terminals, where `HELP` would be cut off.
-const SHORT_HELP: &str = " j/↑↓ move · / filter · c m n sort · k kill · ? all keys · q quit ";
+const SHORT_HELP: &str = " j/k/↑↓ move · / filter · c m n sort · x kill · ? all keys · q quit ";
 
 /// Levels for sparkline / bar glyphs, low → high.
 const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
-/// Style the persistent action line by what it reports.
-fn action_style(status: &str) -> Style {
-    let base = if status.contains("killed") {
-        Style::default().fg(Color::Green)
-    } else if status.contains("killing") {
-        Style::default().fg(Color::Yellow)
-    } else {
-        // protected / permission denied / other errors
-        Style::default().fg(Color::Red)
+/// Style the persistent action line by its typed status kind.
+fn action_style(kind: StatusKind) -> Style {
+    let base = match kind {
+        StatusKind::Success => Style::default().fg(Color::Green),
+        StatusKind::Progress | StatusKind::Alert => Style::default().fg(Color::Yellow),
+        StatusKind::Error => Style::default().fg(Color::Red),
     };
     base.add_modifier(Modifier::BOLD)
 }
@@ -148,7 +145,7 @@ fn why_slow(app: &App, stats: &SysStats) -> Option<String> {
         .iter()
         .filter(|d| !d.protected)
         .max_by(|a, b| a.cpu_pct.total_cmp(&b.cpu_pct));
-    if let Some(d) = busiest.filter(|d| d.cpu_pct >= 25.0) {
+    if let Some(d) = busiest.filter(|d| d.cpu_pct >= 50.0) {
         reasons.push(format!("{} uses {:.0}% CPU", d.label, d.cpu_pct));
     }
     if stats.mem_pct >= 80.0 {
@@ -200,6 +197,14 @@ fn tile(title: String, lines: Vec<Line<'_>>) -> Paragraph<'_> {
 fn render(frame: &mut Frame, app: &App, stats: &SysStats) {
     let area = frame.area();
     let dim = Style::default().fg(Color::DarkGray);
+
+    if app.show_charts {
+        render_charts(frame, app, stats, area);
+        if app.show_help {
+            render_help(frame, app, area);
+        }
+        return;
+    }
 
     let chunks = Layout::vertical([
         Constraint::Length(4), // stat tiles
@@ -604,7 +609,10 @@ fn render(frame: &mut Frame, app: &App, stats: &SysStats) {
                 .add_modifier(Modifier::BOLD),
         ));
     } else if let Some(status) = &app.status {
-        title.push(Span::styled(format!(" {status} "), action_style(status)));
+        title.push(Span::styled(
+            format!(" {} ", status.text),
+            action_style(status.kind),
+        ));
     }
     let mut view_state = Vec::new();
     if !app.filtering && !app.filter.is_empty() {
@@ -613,8 +621,9 @@ fn render(frame: &mut Frame, app: &App, stats: &SysStats) {
     if !app.grouped {
         view_state.push("ungrouped".to_string());
     }
-    if !app.marked.is_empty() {
-        view_state.push(format!("{} marked", app.marked.len()));
+    let visible_marked = app.visible_marked_count();
+    if visible_marked > 0 {
+        view_state.push(format!("{visible_marked} marked"));
     }
     if !app.pinned.is_empty() {
         view_state.push(format!("{} pinned", app.pinned.len()));
@@ -645,20 +654,54 @@ fn render(frame: &mut Frame, app: &App, stats: &SysStats) {
     }
 }
 
+/// Full-screen page with the recent CPU and memory history.
+fn render_charts(frame: &mut Frame, app: &App, stats: &SysStats, area: Rect) {
+    let dim = Style::default().fg(Color::DarkGray);
+    let halves = Layout::vertical([Constraint::Ratio(1, 2); 2]).split(area);
+    let charts = [
+        ("CPU", &app.cpu_history, stats.cpu_pct, Color::Cyan),
+        ("MEMORY", &app.mem_history, stats.mem_pct, Color::Magenta),
+    ];
+    for (half, (name, history, now, color)) in halves.iter().zip(charts) {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(dim)
+            .title(format!(" {name} · now {now:.0}% "))
+            .title_bottom(Span::styled(" 0-100% · v / esc back · q quit ", dim));
+        let samples: Vec<u64> = history
+            .iter()
+            .skip(
+                history
+                    .len()
+                    .saturating_sub(half.width.saturating_sub(2) as usize),
+            )
+            .map(|pct| pct.clamp(0.0, 100.0).round() as u64)
+            .collect();
+        let sparkline = Sparkline::default()
+            .block(block)
+            .data(samples)
+            .max(100)
+            .style(Style::default().fg(color));
+        frame.render_widget(sparkline, *half);
+    }
+}
+
 /// Centered popup with every key and the recent kills.
 fn render_help(frame: &mut Frame, app: &App, area: Rect) {
     let keys = [
-        ("j / ↓  ↑", "move"),
+        ("j/k / ↑↓", "move down / up"),
         ("g / G", "jump to top / bottom"),
         ("/", "filter by name"),
         ("c m n", "sort by CPU, memory, name"),
         ("t", "group helpers on or off"),
         ("space", "mark a row, Esc clears marks"),
         ("p", "pin the row on top"),
-        ("k", "kill the row or all marked rows"),
-        ("K", "kill only the busiest process of the row"),
+        ("x", "kill the row or all marked rows"),
+        ("X", "kill only the heaviest process of the row"),
+        ("v", "charts page: CPU and memory history"),
         ("?", "show this help"),
-        ("q", "quit"),
+        ("q / ^C", "quit"),
     ];
     let bold = Style::default().add_modifier(Modifier::BOLD);
     let dim = Style::default().fg(Color::DarkGray);
@@ -770,43 +813,100 @@ impl Drop for TerminalGuard {
 enum Cmd {
     Tui,
     Help,
+    Version,
+    Top { limit: usize, json: bool },
     Port(u16),
     PortJson(u16),
-    KillPort(u16),
+    KillPort(Vec<u16>),
     KillName(String),
     Error(String),
+}
+
+fn parse_port_num(raw: &str) -> Result<u16, String> {
+    match raw.parse::<u16>() {
+        Ok(p) if p > 0 => Ok(p),
+        _ => Err(format!("invalid port: {raw}")),
+    }
+}
+
+fn parse_top_args(rest: &[String]) -> Cmd {
+    let mut limit: Option<usize> = None;
+    let mut json = false;
+    for arg in rest {
+        if arg == "--json" && !json {
+            json = true;
+        } else if limit.is_none() && !arg.starts_with('-') {
+            match arg.parse::<usize>() {
+                Ok(n) if n > 0 => limit = Some(n),
+                _ => return Cmd::Error(format!("invalid top count: {arg}")),
+            }
+        } else {
+            return Cmd::Error(format!("unknown argument: {arg}"));
+        }
+    }
+    Cmd::Top {
+        limit: limit.unwrap_or(10),
+        json,
+    }
 }
 
 fn parse_args(args: &[String]) -> Cmd {
     match args.first().map(String::as_str) {
         None => Cmd::Tui,
-        Some("-h") | Some("--help") => Cmd::Help,
-        Some("--json") if args.get(1).map(String::as_str) == Some("--port") => {
+        Some("-h") | Some("--help") => {
+            if let Some(extra) = args.get(1) {
+                Cmd::Error(format!("unknown argument: {extra}"))
+            } else {
+                Cmd::Help
+            }
+        }
+        Some("-V") | Some("--version") => {
+            if let Some(extra) = args.get(1) {
+                Cmd::Error(format!("unknown argument: {extra}"))
+            } else {
+                Cmd::Version
+            }
+        }
+        Some("--json")
+            if matches!(
+                args.get(1).map(String::as_str),
+                Some("--port") | Some("--top")
+            ) =>
+        {
             let reordered: Vec<String> = [&args[1..], &args[..1]].concat();
             parse_args(&reordered)
         }
-        Some("--port") | Some("--kill-port") => {
-            let flag = &args[0];
+        Some("--top") => parse_top_args(&args[1..]),
+        Some("--port") => {
             let Some(raw) = args.get(1) else {
-                return Cmd::Error(format!("{flag} needs a port number"));
+                return Cmd::Error("--port needs a port number".to_string());
             };
-            match raw.parse::<u16>() {
-                Ok(p) if p > 0 => {
-                    if flag != "--port" {
-                        Cmd::KillPort(p)
-                    } else {
-                        match args.get(2).map(String::as_str) {
-                            None => Cmd::Port(p),
-                            Some("--json") => Cmd::PortJson(p),
-                            Some(other) => Cmd::Error(format!("unknown argument: {other}")),
-                        }
-                    }
-                }
-                _ => Cmd::Error(format!("invalid port: {raw}")),
+            match parse_port_num(raw) {
+                Ok(p) => match args.get(2).map(String::as_str) {
+                    None => Cmd::Port(p),
+                    Some("--json") if args.len() == 3 => Cmd::PortJson(p),
+                    Some("--json") => Cmd::Error(format!("unknown argument: {}", args[3])),
+                    Some(other) => Cmd::Error(format!("unknown argument: {other}")),
+                },
+                Err(msg) => Cmd::Error(msg),
             }
         }
-        Some("--kill") => match args.get(1) {
-            Some(name) if !name.trim().is_empty() => Cmd::KillName(name.trim().to_string()),
+        Some("--kill-port") => {
+            if args.len() < 2 {
+                return Cmd::Error("--kill-port needs at least one port number".to_string());
+            }
+            let mut ports = Vec::with_capacity(args.len() - 1);
+            for raw in &args[1..] {
+                match parse_port_num(raw) {
+                    Ok(p) => ports.push(p),
+                    Err(msg) => return Cmd::Error(msg),
+                }
+            }
+            Cmd::KillPort(ports)
+        }
+        Some("--kill") => match (args.get(1), args.get(2)) {
+            (_, Some(extra)) => Cmd::Error(format!("unknown argument: {extra}")),
+            (Some(name), None) if !name.trim().is_empty() => Cmd::KillName(name.trim().to_string()),
             _ => Cmd::Error("--kill needs a process or app name".to_string()),
         },
         Some(other) => Cmd::Error(format!("unknown argument: {other}")),
@@ -816,20 +916,20 @@ fn parse_args(args: &[String]) -> Cmd {
 const USAGE: &str = "overload — find and kill resource-hungry processes
 
 USAGE:
-    overload                 Launch the interactive TUI
-    overload --port <N>      Show what is listening on TCP port N
-    overload --port <N> --json
-                             Same, as a JSON array for scripts
-    overload --kill-port <N> Kill whatever is listening on TCP port N
-    overload --kill <name>   Kill every process with that name (case-insensitive),
-                             including an app's helpers: --kill \"Google Chrome\"
-    overload --help          Show this help
+    overload                       Launch the interactive TUI
+    overload --top [N] [--json]    Show top N processes by CPU (default 10)
+    overload --port <N> [--json]   Show what is listening on TCP port N
+    overload --kill-port <N>...    Kill whatever is listening on TCP port(s) N
+    overload --kill <name>         Kill every process with that name (case-insensitive),
+                                   including an app's helpers: --kill \"Google Chrome\"
+    overload --version             Show version
+    overload --help                Show this help
 
 TUI KEYS:
-    j / ↑ ↓   move      g / G   top / bottom     / filter
+    j/k / ↑↓  move      g / G   top / bottom     / filter
     c m n     sort      t       group helpers    space mark
-    p         pin       k       kill             K kill busiest only
-    ?         help      q       quit";
+    p         pin       x       kill             X kill heaviest only
+    v         charts    ?       help             q / ^C quit";
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -838,16 +938,35 @@ fn main() -> io::Result<()> {
             println!("{USAGE}");
             Ok(())
         }
+        Cmd::Version => {
+            println!("overload {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Cmd::Top { limit, json } => {
+            cmd_top(limit, json);
+            Ok(())
+        }
         Cmd::Port(p) => {
-            cmd_port(p);
+            if !cmd_port(p) {
+                std::process::exit(1);
+            }
             Ok(())
         }
         Cmd::PortJson(p) => {
-            println!("{}", listeners_json(&listeners_on(p)));
+            let listeners = listeners_on(p);
+            if listeners.is_empty() && ports::is_port_bound_locally(p) {
+                eprintln!(
+                    "overload: port {p} is in use by another user or system daemon (try: sudo overload --port {p} --json)"
+                );
+                std::process::exit(1);
+            }
+            println!("{}", listeners_json(&listeners));
             Ok(())
         }
-        Cmd::KillPort(p) => {
-            cmd_kill_port(p);
+        Cmd::KillPort(ports) => {
+            if !cmd_kill_port(&ports) {
+                std::process::exit(1);
+            }
             Ok(())
         }
         Cmd::KillName(name) => {
@@ -873,17 +992,37 @@ fn listeners_on(port: u16) -> Vec<ports::Listener> {
     })
 }
 
+fn control_center_hint(port: u16, command: &str) -> Option<&'static str> {
+    if command == "ControlCenter" && matches!(port, 5000 | 7000) {
+        Some("macOS AirPlay Receiver — disable in System Settings > General > AirDrop & Handoff")
+    } else {
+        None
+    }
+}
+
 /// `--port N`: print the processes listening on a port.
-fn cmd_port(port: u16) {
+/// Returns `false` when the port is bound by another user/system daemon invisible to unprivileged `lsof`.
+fn cmd_port(port: u16) -> bool {
     let listeners = listeners_on(port);
     if listeners.is_empty() {
+        if ports::is_port_bound_locally(port) {
+            eprintln!(
+                "port {port} is in use by another user or system daemon (try: sudo overload --port {port})"
+            );
+            return false;
+        }
         println!("nothing is listening on port {port}");
-        return;
+        return true;
     }
     println!("port {port}:");
     for l in listeners {
-        println!("  {:>7}  {}", l.pid, l.command);
+        if let Some(hint) = control_center_hint(port, &l.command) {
+            println!("  {:>7}  {} ({hint})", l.pid, l.command);
+        } else {
+            println!("  {:>7}  {}", l.pid, l.command);
+        }
     }
+    true
 }
 
 /// Listeners as a JSON array: `[{"pid":1,"command":"node","port":3000}]`.
@@ -902,6 +1041,65 @@ fn listeners_json(listeners: &[ports::Listener]) -> String {
     format!("[{}]", items.join(","))
 }
 
+fn top_json(rows: &[collector::ProcRow]) -> String {
+    let items: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let ports_str = row
+                .ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let group = ui::app_group(&row.name);
+            format!(
+                r#"{{"pid":{},"name":"{}","group":"{}","cpu_pct":{:.1},"ram_pct":{:.1},"mem_bytes":{},"ports":[{}],"cwd":"{}"}}"#,
+                row.pid,
+                json_escape(&row.name),
+                json_escape(&group),
+                row.cpu_pct,
+                row.ram_pct,
+                row.mem_bytes,
+                ports_str,
+                json_escape(&row.cwd),
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+fn cmd_top(limit: usize, json: bool) {
+    let mut collector = Collector::new();
+    let _ = collector.snapshot();
+    std::thread::sleep(Duration::from_millis(250));
+    let mut rows = collector.snapshot();
+    let port_map = ports::ports_by_pid();
+    for row in &mut rows {
+        if let Some(p) = port_map.get(&row.pid) {
+            row.ports = p.clone();
+        }
+    }
+    rows.truncate(limit);
+    if json {
+        println!("{}", top_json(&rows));
+        return;
+    }
+    println!(
+        "{:>7}  {:>6}  {:>5}  {:>8}  NAME",
+        "PID", "CPU%", "RAM%", "MEM"
+    );
+    for row in rows {
+        println!(
+            "{:>7}  {:>5.1}%  {:>4.1}%  {:>8}  {}",
+            row.pid,
+            row.cpu_pct,
+            row.ram_pct,
+            format_bytes(row.mem_bytes),
+            row.name
+        );
+    }
+}
+
 fn json_escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
@@ -915,19 +1113,69 @@ fn json_escape(text: &str) -> String {
     escaped
 }
 
-/// `--kill-port N`: kill whatever is listening on a port.
-fn cmd_kill_port(port: u16) {
-    let listeners = listeners_on(port);
-    if listeners.is_empty() {
-        println!("nothing is listening on port {port}");
-        return;
+/// Wait up to 2.5s so the background 2s `SIGKILL` escalation thread can finish,
+/// then print and return any processes that are still alive.
+fn wait_for_termination(sent: &[(u32, String)]) -> Vec<(u32, String)> {
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < deadline && sent.iter().any(|(pid, _)| killer::is_alive(*pid)) {
+        std::thread::sleep(Duration::from_millis(100));
     }
-    for l in listeners {
-        match killer::kill(l.pid, &l.command) {
-            Ok(()) => println!("killed {} ({}) on port {port}", l.command, l.pid),
-            Err(e) => println!("could not kill {} ({}): {e:?}", l.command, l.pid),
+    let survivors: Vec<(u32, String)> = sent
+        .iter()
+        .filter(|(pid, _)| killer::is_alive(*pid))
+        .cloned()
+        .collect();
+    for (pid, name) in &survivors {
+        println!("still running: {name} ({pid})");
+    }
+    survivors
+}
+
+/// `--kill-port N [N2 ...]`: kill whatever is listening on one or more ports.
+/// Returns `false` if any port had no visible listener, failed to kill, or survived.
+fn cmd_kill_port(ports_to_kill: &[u16]) -> bool {
+    let mut all_ok = true;
+    let mut sent: Vec<(u32, String)> = Vec::new();
+    let mut seen_pids = std::collections::HashSet::new();
+
+    for &port in ports_to_kill {
+        let listeners = listeners_on(port);
+        if listeners.is_empty() {
+            if ports::is_port_bound_locally(port) {
+                eprintln!(
+                    "port {port} is in use by another user or system daemon (try: sudo overload --kill-port {port})"
+                );
+            } else {
+                println!("nothing is listening on port {port}");
+            }
+            all_ok = false;
+            continue;
+        }
+        for l in listeners {
+            if !seen_pids.insert(l.pid) {
+                continue;
+            }
+            match killer::kill(l.pid, &l.command) {
+                Ok(()) => {
+                    println!("killed {} ({}) on port {port}", l.command, l.pid);
+                    sent.push((l.pid, l.command));
+                }
+                Err(e) => {
+                    if let Some(hint) = control_center_hint(port, &l.command) {
+                        println!("could not kill {} ({}): {e:?} ({hint})", l.command, l.pid);
+                    } else {
+                        println!("could not kill {} ({}): {e:?}", l.command, l.pid);
+                    }
+                    all_ok = false;
+                }
+            }
         }
     }
+
+    if !sent.is_empty() && !wait_for_termination(&sent).is_empty() {
+        all_ok = false;
+    }
+    all_ok
 }
 
 /// True when a process is called `wanted` (lowercase), or is a helper of the app called that.
@@ -954,30 +1202,22 @@ fn cmd_kill_name(name: &str) -> bool {
         match killer::kill(row.pid, &row.name) {
             Ok(()) => {
                 println!("killed {} ({})", row.name, row.pid);
-                sent.push(row);
+                sent.push((row.pid, row.name.clone()));
             }
             Err(e) => println!("could not kill {} ({}): {e:?}", row.name, row.pid),
         }
     }
-    // The SIGKILL fallback runs on a thread 2s after SIGTERM, so stay alive until it has run.
-    let deadline = Instant::now() + Duration::from_millis(2500);
-    while Instant::now() < deadline && sent.iter().any(|row| killer::is_alive(row.pid)) {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let survivors: Vec<_> = sent
-        .iter()
-        .filter(|row| killer::is_alive(row.pid))
-        .collect();
-    for row in &survivors {
-        println!("still running: {} ({})", row.name, row.pid);
-    }
+    let survivors = wait_for_termination(&sent);
     survivors.is_empty() && sent.len() == targets.len()
 }
 
-/// Take a process snapshot and annotate each row with its listening ports.
-fn snapshot_with_ports(collector: &mut Collector) -> Vec<collector::ProcRow> {
+/// Take a process snapshot and annotate each row with cached background ports.
+fn snapshot_with_watcher(
+    collector: &mut Collector,
+    port_watcher: &ports::PortWatcher,
+) -> Vec<collector::ProcRow> {
     let mut rows = collector.snapshot();
-    let port_map = ports::ports_by_pid();
+    let port_map = port_watcher.latest_and_refresh();
     for r in &mut rows {
         if let Some(p) = port_map.get(&r.pid) {
             r.ports = p.clone();
@@ -998,23 +1238,24 @@ fn run_tui() -> io::Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     let mut collector = Collector::new();
+    let port_watcher = ports::PortWatcher::new();
     let mut app = App::new();
 
     // sysinfo reports 0% CPU on the first read (it needs two samples spaced
-    // apart to compute deltas). Prime once, wait a beat, then take the real
-    // snapshot so the first frame is correctly sorted with the cursor on the
-    // hottest process — no need to scroll up after launch.
+    // apart to compute deltas). Prime once, wait a beat (while PortWatcher also
+    // finishes its initial lsof scan in parallel), then take the real snapshot.
     let _ = collector.snapshot();
     let _ = collector.system_stats();
     std::thread::sleep(Duration::from_millis(250));
-    app.set_rows(snapshot_with_ports(&mut collector));
+    app.set_rows(snapshot_with_watcher(&mut collector, &port_watcher));
     let mut stats = collector.system_stats();
-    app.record_cpu(stats.cpu_pct);
+    app.record_stats(stats.cpu_pct, stats.mem_pct);
     let mut last = Instant::now();
 
     let result = run(
         &mut terminal,
         &mut collector,
+        &port_watcher,
         &mut app,
         &mut stats,
         &mut last,
@@ -1027,15 +1268,20 @@ fn run_tui() -> io::Result<()> {
 fn run<B: Backend>(
     terminal: &mut Terminal<B>,
     collector: &mut Collector,
+    port_watcher: &ports::PortWatcher,
     app: &mut App,
     stats: &mut SysStats,
     last: &mut Instant,
 ) -> io::Result<()> {
+    let mut dirty = true;
     loop {
         if TERM_REQUESTED.load(Ordering::Relaxed) {
             return Ok(());
         }
-        terminal.draw(|f| render(f, app, stats))?;
+        if dirty {
+            terminal.draw(|f| render(f, app, stats))?;
+            dirty = false;
+        }
 
         let has_event = match event::poll(Duration::from_millis(200)) {
             Ok(ready) => ready,
@@ -1047,9 +1293,10 @@ fn run<B: Backend>(
         }
 
         if has_event {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == event::KeyEventKind::Press {
-                    match app.handle_key(key.code) {
+            match event::read()? {
+                Event::Key(key) if key.kind == event::KeyEventKind::Press => {
+                    dirty = true;
+                    match app.handle_key_event(key) {
                         Action::Quit => return Ok(()),
                         Action::Kill(targets, label) => {
                             // Kill every target with its real OS process name; register accepted pids.
@@ -1062,7 +1309,7 @@ fn run<B: Backend>(
                                 }
                             }
                             if killed.is_empty() {
-                                app.status = Some(format!("{label}: {last_err:?}"));
+                                app.set_status(StatusKind::Error, format!("{label}: {last_err:?}"));
                             } else {
                                 app.register_kill(killed, label);
                             }
@@ -1070,18 +1317,21 @@ fn run<B: Backend>(
                         Action::None => {}
                     }
                 }
+                Event::Resize(_, _) => dirty = true,
+                _ => {}
             }
         }
 
         if last.elapsed() >= REFRESH {
             // set_rows rebuilds the view and keeps the cursor on the same row.
-            app.set_rows(snapshot_with_ports(collector));
+            app.set_rows(snapshot_with_watcher(collector, port_watcher));
             for label in app.new_alerts.drain(..) {
                 notify(&label);
             }
             *stats = collector.system_stats();
-            app.record_cpu(stats.cpu_pct);
+            app.record_stats(stats.cpu_pct, stats.mem_pct);
             *last = Instant::now();
+            dirty = true;
         }
     }
 }
@@ -1134,11 +1384,46 @@ mod tests {
         assert_eq!(parse_args(&args(&[])), Cmd::Tui);
         assert_eq!(parse_args(&args(&["--help"])), Cmd::Help);
         assert_eq!(parse_args(&args(&["-h"])), Cmd::Help);
+        assert_eq!(parse_args(&args(&["--version"])), Cmd::Version);
+        assert_eq!(parse_args(&args(&["-V"])), Cmd::Version);
+        assert_eq!(
+            parse_args(&args(&["--top"])),
+            Cmd::Top {
+                limit: 10,
+                json: false
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["--top", "5", "--json"])),
+            Cmd::Top {
+                limit: 5,
+                json: true
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["--json", "--top", "3"])),
+            Cmd::Top {
+                limit: 3,
+                json: true
+            }
+        );
         assert_eq!(parse_args(&args(&["--port", "3000"])), Cmd::Port(3000));
         assert_eq!(
             parse_args(&args(&["--kill-port", "8080"])),
-            Cmd::KillPort(8080)
+            Cmd::KillPort(vec![8080])
         );
+        assert_eq!(
+            parse_args(&args(&["--kill-port", "3000", "3001"])),
+            Cmd::KillPort(vec![3000, 3001])
+        );
+    }
+
+    #[test]
+    fn control_center_hint_flags_airplay_ports() {
+        assert!(control_center_hint(5000, "ControlCenter").is_some());
+        assert!(control_center_hint(7000, "ControlCenter").is_some());
+        assert!(control_center_hint(3000, "ControlCenter").is_none());
+        assert!(control_center_hint(5000, "python").is_none());
     }
 
     #[test]
@@ -1216,6 +1501,36 @@ mod tests {
             Cmd::Error(_)
         ));
         assert!(matches!(parse_args(&args(&["--bogus"])), Cmd::Error(_)));
+        assert!(matches!(
+            parse_args(&args(&["--version", "extra"])),
+            Cmd::Error(_)
+        ));
+        assert!(matches!(
+            parse_args(&args(&["--help", "extra"])),
+            Cmd::Error(_)
+        ));
+        assert!(matches!(
+            parse_args(&args(&["--kill", "node", "extra"])),
+            Cmd::Error(_)
+        ));
+        assert!(matches!(
+            parse_args(&args(&["--port", "3000", "--json", "extra"])),
+            Cmd::Error(_)
+        ));
+        assert!(matches!(parse_args(&args(&["--top", "0"])), Cmd::Error(_)));
+    }
+
+    #[test]
+    fn top_json_serializes_rows_cleanly() {
+        let mut row = proc(4242, "Google Chrome Helper (Renderer)", 37.5, 2.4);
+        row.mem_bytes = 1048576;
+        row.ports = vec![3000, 8080];
+        row.cwd = "~/work/app".to_string();
+        let out = top_json(&[row]);
+        assert!(out.contains(r#""pid":4242"#));
+        assert!(out.contains(r#""group":"Google Chrome""#));
+        assert!(out.contains(r#""ports":[3000,8080]"#));
+        assert!(out.contains(r#""cwd":"~/work/app""#));
     }
 
     #[test]
@@ -1335,7 +1650,19 @@ mod tests {
         let mut app = App::new();
         app.set_rows(vec![proc(5000, "node", 10.0, 1.0)]);
         assert!(rendered_text(&app, 80, 12).contains("? all keys"));
-        assert!(rendered_text(&app, 160, 12).contains("K kill one"));
+        assert!(rendered_text(&app, 160, 12).contains("X kill one"));
+        assert!(rendered_text(&app, 160, 12).contains("v charts"));
+    }
+
+    #[test]
+    fn render_charts_displays_cpu_and_memory_panels() {
+        let mut app = App::new();
+        app.record_stats(42.0, 68.0);
+        app.show_charts = true;
+        let text = rendered_text(&app, 80, 12);
+        assert!(text.contains("CPU · now 78%"));
+        assert!(text.contains("MEMORY · now 61%"));
+        assert!(text.contains("v / esc back"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::classifier::{classify, Protection};
 use crate::collector::ProcRow;
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
@@ -24,6 +24,20 @@ pub enum Action {
     Quit,
     /// Kill every target in the selected row or batch, preserving each real OS process name.
     Kill(Vec<KillTarget>, String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusKind {
+    Progress,
+    Success,
+    Alert,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusMsg {
+    pub kind: StatusKind,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,8 +86,12 @@ pub struct DisplayRow {
 }
 
 /// Collapse a process name to its app group by trimming helper/parenthetical
-/// suffixes: "Google Chrome Helper (Renderer)" → "Google Chrome".
+/// suffixes and mapping common macOS multi-process helper families.
 pub fn app_group(name: &str) -> String {
+    if name.starts_with("com.apple.WebKit.") {
+        return "Safari (WebKit)".to_string();
+    }
+    let had_helper = name.contains(" Helper");
     let mut s = name;
     if let Some(i) = s.find(" Helper") {
         s = &s[..i];
@@ -81,14 +99,19 @@ pub fn app_group(name: &str) -> String {
     if let Some(i) = s.find(" (") {
         s = &s[..i];
     }
-    s.trim().to_string()
+    let base = s.trim();
+    match base {
+        "Code" if had_helper => "VS Code".to_string(),
+        "Cursor" if had_helper => "Cursor".to_string(),
+        other => other.to_string(),
+    }
 }
 
 pub struct App {
     raw: Vec<ProcRow>,
     pub display: Vec<DisplayRow>,
     pub selected: usize,
-    pub status: Option<String>,
+    pub status: Option<StatusMsg>,
     /// Issued kills not yet observed gone: (pids, label).
     pending: Vec<(Vec<u32>, String)>,
     pub grouped: bool,
@@ -100,6 +123,8 @@ pub struct App {
     pub history: HashMap<String, VecDeque<f32>>,
     /// Global CPU usage history for the header sparkline (oldest→newest).
     pub cpu_history: VecDeque<f32>,
+    /// Global memory usage history for the charts page (oldest→newest).
+    pub mem_history: VecDeque<f32>,
     /// Rows the user has marked for batch kill, by display-row key.
     pub marked: HashSet<String>,
     /// Rows kept at the top of the list, by display-row key.
@@ -114,6 +139,7 @@ pub struct App {
     /// Recent confirmed kills, newest last.
     pub kill_log: VecDeque<(Instant, String)>,
     pub show_help: bool,
+    pub show_charts: bool,
 }
 
 impl App {
@@ -130,6 +156,7 @@ impl App {
             filtering: false,
             history: HashMap::new(),
             cpu_history: VecDeque::new(),
+            mem_history: VecDeque::new(),
             marked: HashSet::new(),
             pinned: HashSet::new(),
             sorted_keys: HashSet::new(),
@@ -138,14 +165,20 @@ impl App {
             new_alerts: Vec::new(),
             kill_log: VecDeque::new(),
             show_help: false,
+            show_charts: false,
         }
     }
 
-    /// Record one global CPU sample for the header sparkline.
-    pub fn record_cpu(&mut self, cpu_pct: f32) {
-        self.cpu_history.push_back(cpu_pct);
-        while self.cpu_history.len() > HISTORY_LEN {
-            self.cpu_history.pop_front();
+    /// Record one global CPU and memory sample for the sparklines and charts page.
+    pub fn record_stats(&mut self, cpu_pct: f32, mem_pct: f32) {
+        for (history, value) in [
+            (&mut self.cpu_history, cpu_pct),
+            (&mut self.mem_history, mem_pct),
+        ] {
+            history.push_back(value);
+            while history.len() > HISTORY_LEN {
+                history.pop_front();
+            }
         }
     }
 
@@ -156,12 +189,41 @@ impl App {
             [single] => single.to_string(),
             many => format!("{} procs", many.len()),
         };
-        self.status = Some(format!("killing {label} ({detail})…"));
+        self.set_status(StatusKind::Progress, format!("killing {label} ({detail})…"));
         self.pending.push((pids, label));
+    }
+
+    pub fn set_status(&mut self, kind: StatusKind, text: impl Into<String>) {
+        self.status = Some(StatusMsg {
+            kind,
+            text: text.into(),
+        });
+    }
+
+    pub fn visible_marked_count(&self) -> usize {
+        self.display
+            .iter()
+            .filter(|d| self.marked.contains(&d.key))
+            .count()
     }
 
     pub fn set_rows(&mut self, rows: Vec<ProcRow>) {
         self.raw = rows;
+
+        // Prune marks and pins whose backing process/group no longer exists.
+        let live_keys: HashSet<String> = self
+            .raw
+            .iter()
+            .map(|r| {
+                if self.grouped {
+                    app_group(&r.name)
+                } else {
+                    format!("pid:{}", r.pid)
+                }
+            })
+            .collect();
+        self.marked.retain(|k| live_keys.contains(k));
+        self.pinned.retain(|k| live_keys.contains(k));
 
         // Resolve pending kills against the processes still present.
         let present: std::collections::HashSet<u32> = self.raw.iter().map(|r| r.pid).collect();
@@ -169,7 +231,7 @@ impl App {
         for (pids, label) in pending {
             let alive: Vec<u32> = pids.into_iter().filter(|p| present.contains(p)).collect();
             if alive.is_empty() {
-                self.status = Some(format!("✓ killed {label}"));
+                self.set_status(StatusKind::Success, format!("✓ killed {label}"));
                 self.kill_log.push_back((Instant::now(), label));
                 if self.kill_log.len() > KILL_LOG_LEN {
                     self.kill_log.pop_front();
@@ -204,7 +266,10 @@ impl App {
             }
             still_hot.insert(d.key.clone());
             if !self.alerted.contains(&d.key) {
-                self.status = Some(format!("⚠ {} over {ALERT_CPU:.0}% CPU for 30s", d.label));
+                self.status = Some(StatusMsg {
+                    kind: StatusKind::Alert,
+                    text: format!("⚠ {} over {ALERT_CPU:.0}% CPU for 30s", d.label),
+                });
                 self.new_alerts.push(d.label.clone());
             }
         }
@@ -371,12 +436,39 @@ impl App {
         }
     }
 
+    #[cfg(test)]
     pub fn handle_key(&mut self, code: KeyCode) -> Action {
+        self.handle_key_event(KeyEvent::from(code))
+    }
+
+    pub fn handle_key_event(&mut self, key: KeyEvent) -> Action {
+        let code = key.code;
+        let mods = key.modifiers;
+        if mods.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('c' | 'C')) {
+            return Action::Quit;
+        }
         if self.filtering {
-            return self.handle_filter_key(code);
+            return self.handle_filter_key(key);
         }
         if self.show_help {
-            self.show_help = false;
+            if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
+                self.show_help = false;
+            }
+            return Action::None;
+        }
+        if self.show_charts {
+            if mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
+                return Action::None;
+            }
+            match code {
+                KeyCode::Char('q') => return Action::Quit,
+                KeyCode::Char('v') | KeyCode::Esc => self.show_charts = false,
+                KeyCode::Char('?') => self.show_help = true,
+                _ => {}
+            }
+            return Action::None;
+        }
+        if mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
             return Action::None;
         }
 
@@ -384,12 +476,16 @@ impl App {
         match code {
             KeyCode::Char('q') => Action::Quit,
             KeyCode::Esc => {
-                // Esc clears an active selection first; only quits when idle.
-                if self.marked.is_empty() {
-                    Action::Quit
-                } else {
+                // Esc clears active filter first, then marks; quits only when idle.
+                if !self.filter.is_empty() {
+                    self.filter.clear();
+                    self.rebuild(true);
+                    Action::None
+                } else if !self.marked.is_empty() {
                     self.marked.clear();
                     Action::None
+                } else {
+                    Action::Quit
                 }
             }
             KeyCode::Char(' ') => {
@@ -411,7 +507,7 @@ impl App {
                 }
                 Action::None
             }
-            KeyCode::Up => {
+            KeyCode::Char('k') | KeyCode::Up => {
                 self.selected = self.selected.saturating_sub(1);
                 Action::None
             }
@@ -448,11 +544,17 @@ impl App {
             }
             KeyCode::Char('t') => {
                 self.grouped = !self.grouped;
+                self.marked.clear();
+                self.pinned.clear();
                 self.rebuild(false);
                 Action::None
             }
             KeyCode::Char('?') => {
                 self.show_help = true;
+                Action::None
+            }
+            KeyCode::Char('v') => {
+                self.show_charts = true;
                 Action::None
             }
             KeyCode::Char('p') => {
@@ -465,28 +567,35 @@ impl App {
                 }
                 Action::None
             }
-            KeyCode::Char('K') => {
-                // Collector rows come busiest first, so the first pid is the busiest member.
+            KeyCode::Char('X') => {
                 let Some(d) = self.display.get(self.selected) else {
                     return Action::None;
                 };
                 if d.protected {
-                    self.status = Some(format!("{} is protected — not killed", d.label));
+                    self.set_status(
+                        StatusKind::Error,
+                        format!("{} is protected — not killed", d.label),
+                    );
                     return Action::None;
                 }
-                let target = d.targets[0].clone();
+                let target = self
+                    .heaviest_member(d)
+                    .unwrap_or_else(|| d.targets[0].clone());
                 let pid = target.pid;
                 Action::Kill(vec![target], format!("{} ({pid})", d.label))
             }
-            KeyCode::Char('k') => {
-                if !self.marked.is_empty() {
+            KeyCode::Char('x') => {
+                if self.visible_marked_count() > 0 {
                     return self.kill_marked();
                 }
                 let Some(d) = self.display.get(self.selected) else {
                     return Action::None;
                 };
                 if d.protected {
-                    self.status = Some(format!("{} is protected — not killed", d.label));
+                    self.set_status(
+                        StatusKind::Error,
+                        format!("{} is protected — not killed", d.label),
+                    );
                     Action::None
                 } else {
                     Action::Kill(d.targets.clone(), d.label.clone())
@@ -496,13 +605,34 @@ impl App {
         }
     }
 
-    /// Kill every marked, non-protected row. Clears the marks.
+    /// Pick the single heaviest member of `row` according to the active sort
+    /// (highest memory when sorted by RAM, otherwise highest CPU).
+    fn heaviest_member(&self, row: &DisplayRow) -> Option<KillTarget> {
+        self.raw
+            .iter()
+            .filter(|r| row.pids.contains(&r.pid))
+            .max_by(|a, b| match self.sort {
+                Sort::Ram => a
+                    .mem_bytes
+                    .cmp(&b.mem_bytes)
+                    .then_with(|| a.ram_pct.total_cmp(&b.ram_pct)),
+                _ => a.cpu_pct.total_cmp(&b.cpu_pct),
+            })
+            .map(|r| KillTarget {
+                pid: r.pid,
+                name: r.name.clone(),
+            })
+    }
+
+    /// Kill every visible marked, non-protected row. Clears the processed marks.
     fn kill_marked(&mut self) -> Action {
         let mut targets = Vec::new();
         let mut rows = 0usize;
         let mut skipped_protected = 0usize;
+        let mut consumed = Vec::new();
         for d in &self.display {
             if self.marked.contains(&d.key) {
+                consumed.push(d.key.clone());
                 if d.protected {
                     skipped_protected += 1;
                 } else {
@@ -511,19 +641,49 @@ impl App {
                 }
             }
         }
-        self.marked.clear();
+        for key in consumed {
+            self.marked.remove(&key);
+        }
         if targets.is_empty() {
-            self.status = Some(format!(
-                "nothing killable selected ({skipped_protected} protected)"
-            ));
+            self.set_status(
+                StatusKind::Error,
+                format!("nothing killable selected ({skipped_protected} protected)"),
+            );
             Action::None
         } else {
             Action::Kill(targets, format!("{rows} selected"))
         }
     }
 
-    fn handle_filter_key(&mut self, code: KeyCode) -> Action {
-        match code {
+    fn handle_filter_key(&mut self, key: KeyEvent) -> Action {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('u' | 'U') => {
+                    self.filter.clear();
+                    self.rebuild(true);
+                }
+                KeyCode::Char('w' | 'W') => {
+                    let trimmed = self.filter.trim_end().len();
+                    self.filter.truncate(trimmed);
+                    while let Some(ch) = self.filter.chars().next_back() {
+                        if ch.is_whitespace() {
+                            break;
+                        }
+                        self.filter.pop();
+                    }
+                    self.rebuild(true);
+                }
+                _ => {}
+            }
+            return Action::None;
+        }
+        if key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            return Action::None;
+        }
+        match key.code {
             KeyCode::Esc => {
                 self.filtering = false;
                 self.filter.clear();
@@ -607,10 +767,12 @@ mod tests {
     }
 
     #[test]
-    fn j_moves_down_like_arrow() {
+    fn j_and_k_move_down_and_up_like_arrows() {
         let mut a = app_with(vec![row(1, "alpha", 9.0), row(2, "bravo", 8.0)]);
         a.handle_key(KeyCode::Char('j'));
         assert_eq!(a.selected, 1);
+        a.handle_key(KeyCode::Char('k'));
+        assert_eq!(a.selected, 0);
     }
 
     #[test]
@@ -629,10 +791,10 @@ mod tests {
     }
 
     #[test]
-    fn k_on_killable_returns_kill_with_pids() {
+    fn x_on_killable_returns_kill_with_pids() {
         let mut a = app_with(vec![row(8981, "python", 99.0)]);
         assert_eq!(
-            a.handle_key(KeyCode::Char('k')),
+            a.handle_key(KeyCode::Char('x')),
             Action::Kill(
                 vec![KillTarget {
                     pid: 8981,
@@ -644,10 +806,14 @@ mod tests {
     }
 
     #[test]
-    fn k_on_protected_returns_none_and_sets_status() {
+    fn x_on_protected_returns_none_and_sets_error_status() {
         let mut a = app_with(vec![row(50, "WindowServer", 42.0)]);
-        assert_eq!(a.handle_key(KeyCode::Char('k')), Action::None);
-        assert!(a.status.is_some());
+        assert_eq!(a.handle_key(KeyCode::Char('x')), Action::None);
+        assert_eq!(
+            a.status.as_ref().map(|s| s.kind),
+            Some(StatusKind::Error),
+            "protected refusal must carry Error kind, never Success"
+        );
     }
 
     #[test]
@@ -680,7 +846,7 @@ mod tests {
             row(1002, "Google Chrome Helper (GPU)", 5.0),
         ]);
         // Chrome is the top row by CPU.
-        match a.handle_key(KeyCode::Char('k')) {
+        match a.handle_key(KeyCode::Char('x')) {
             Action::Kill(mut targets, label) => {
                 assert_eq!(label, "Google Chrome");
                 targets.sort();
@@ -751,10 +917,16 @@ mod tests {
     fn register_kill_then_disappearance_flips_status_to_killed() {
         let mut a = app_with(vec![row(8981, "python", 99.0), row(1, "a", 1.0)]);
         a.register_kill(vec![8981], "python".to_string());
-        assert!(a.status.as_deref().unwrap().contains("killing"));
+        assert_eq!(a.status.as_ref().unwrap().kind, StatusKind::Progress);
+        assert!(a.status.as_ref().unwrap().text.contains("killing"));
         a.set_rows(vec![row(1, "a", 1.0)]);
-        let s = a.status.as_deref().unwrap();
-        assert!(s.contains("killed") && s.contains("python"), "got: {s}");
+        let st = a.status.as_ref().unwrap();
+        assert_eq!(st.kind, StatusKind::Success);
+        assert!(
+            st.text.contains("killed") && st.text.contains("python"),
+            "got: {}",
+            st.text
+        );
     }
 
     #[test]
@@ -766,7 +938,7 @@ mod tests {
         a.register_kill(vec![1, 2], "Chrome".to_string());
         // Only pid 1 died; pid 2 still alive → still killing.
         a.set_rows(vec![row(2, "Chrome Helper", 5.0)]);
-        assert!(a.status.as_deref().unwrap().contains("killing"));
+        assert!(a.status.as_ref().unwrap().text.contains("killing"));
     }
 
     #[test]
@@ -801,13 +973,13 @@ mod tests {
     }
 
     #[test]
-    fn k_with_marks_batch_kills_all_marked_killable_rows() {
+    fn x_with_marks_batch_kills_all_marked_killable_rows() {
         let mut a = app_with(vec![row(8981, "python", 99.0), row(8982, "node", 50.0)]);
         a.selected = 0;
         a.handle_key(KeyCode::Char(' ')); // mark python
         a.selected = 1;
         a.handle_key(KeyCode::Char(' ')); // mark node
-        match a.handle_key(KeyCode::Char('k')) {
+        match a.handle_key(KeyCode::Char('x')) {
             Action::Kill(mut targets, label) => {
                 targets.sort();
                 assert_eq!(
@@ -831,16 +1003,73 @@ mod tests {
     }
 
     #[test]
-    fn esc_clears_marks_before_quitting() {
-        let mut a = app_with(vec![row(8981, "python", 99.0)]);
-        a.handle_key(KeyCode::Char(' ')); // mark one
-        assert_eq!(a.handle_key(KeyCode::Esc), Action::None, "esc clears marks");
+    fn esc_clears_active_filter_then_marks_before_quitting() {
+        let mut a = app_with(vec![row(8981, "python", 99.0), row(8982, "node", 50.0)]);
+        a.handle_key(KeyCode::Char(' ')); // mark python
+        a.handle_key(KeyCode::Char('/'));
+        a.handle_key(KeyCode::Char('d'));
+        a.handle_key(KeyCode::Enter); // commit filter "d" -> only node visible
+        assert_eq!(a.display.len(), 1);
+        assert_eq!(
+            a.handle_key(KeyCode::Esc),
+            Action::None,
+            "first Esc clears committed filter without quitting"
+        );
+        assert!(a.filter.is_empty());
+        assert_eq!(a.display.len(), 2);
+        assert_eq!(
+            a.handle_key(KeyCode::Esc),
+            Action::None,
+            "second Esc clears marks"
+        );
         assert!(a.marked.is_empty());
         assert_eq!(
             a.handle_key(KeyCode::Esc),
             Action::Quit,
-            "esc quits when idle"
+            "third Esc quits when idle"
         );
+    }
+
+    #[test]
+    fn exited_rows_prune_stale_marks_and_pins() {
+        let mut a = app_with(vec![row(8981, "python", 99.0), row(8982, "node", 50.0)]);
+        a.handle_key(KeyCode::Char(' '));
+        a.handle_key(KeyCode::Char('p'));
+        assert_eq!(a.marked.len(), 1);
+        assert_eq!(a.pinned.len(), 1);
+        a.set_rows(vec![row(8982, "node", 50.0)]);
+        assert!(a.marked.is_empty(), "exited process mark pruned");
+        assert!(a.pinned.is_empty(), "exited process pin pruned");
+    }
+
+    #[test]
+    fn v_toggles_charts_view_and_esc_returns_to_table() {
+        let mut a = app_with(vec![row(8981, "python", 99.0)]);
+        assert!(!a.show_charts);
+        a.handle_key(KeyCode::Char('v'));
+        assert!(a.show_charts);
+        assert_eq!(a.handle_key(KeyCode::Esc), Action::None);
+        assert!(!a.show_charts);
+        a.handle_key(KeyCode::Char('v'));
+        assert_eq!(a.handle_key(KeyCode::Char('q')), Action::Quit);
+    }
+
+    #[test]
+    fn record_stats_caps_cpu_and_memory_ring_buffers() {
+        let mut a = App::new();
+        for i in 0..(HISTORY_LEN + 10) {
+            a.record_stats(i as f32, (i * 2) as f32);
+        }
+        assert_eq!(a.cpu_history.len(), HISTORY_LEN);
+        assert_eq!(a.mem_history.len(), HISTORY_LEN);
+    }
+
+    #[test]
+    fn app_group_maps_macos_webkit_vscode_and_cursor_helpers() {
+        assert_eq!(app_group("com.apple.WebKit.WebContent"), "Safari (WebKit)");
+        assert_eq!(app_group("Code Helper (Renderer)"), "VS Code");
+        assert_eq!(app_group("Cursor Helper (Plugin)"), "Cursor");
+        assert_eq!(app_group("Google Chrome Helper (GPU)"), "Google Chrome");
     }
 
     #[test]
@@ -886,13 +1115,14 @@ mod tests {
     }
 
     #[test]
-    fn shift_k_kills_only_the_first_member_of_a_group() {
-        let mut a = app_with(vec![
-            row(1001, "Google Chrome Helper (Renderer)", 10.0),
-            row(1002, "Google Chrome Helper (GPU)", 5.0),
-        ]);
+    fn shift_x_kills_heaviest_member_respecting_active_sort() {
+        let mut r_cpu = rowm(1001, "Google Chrome Helper (Renderer)", 40.0, 1.0);
+        r_cpu.mem_bytes = 100;
+        let mut r_ram = rowm(1002, "Google Chrome Helper (GPU)", 1.0, 35.0);
+        r_ram.mem_bytes = 9_000_000;
+        let mut a = app_with(vec![r_cpu, r_ram]);
         assert_eq!(
-            a.handle_key(KeyCode::Char('K')),
+            a.handle_key(KeyCode::Char('X')),
             Action::Kill(
                 vec![KillTarget {
                     pid: 1001,
@@ -901,6 +1131,33 @@ mod tests {
                 "Google Chrome (1001)".to_string(),
             )
         );
+        a.handle_key(KeyCode::Char('m')); // switch to RAM sort
+        assert_eq!(
+            a.handle_key(KeyCode::Char('X')),
+            Action::Kill(
+                vec![KillTarget {
+                    pid: 1002,
+                    name: "Google Chrome Helper (GPU)".to_string(),
+                }],
+                "Google Chrome (1002)".to_string(),
+            )
+        );
+    }
+
+    #[test]
+    fn ctrl_c_quits_everywhere_and_ctrl_x_does_not_kill() {
+        let mut a = app_with(vec![row(8981, "python", 99.0)]);
+        let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        assert_eq!(a.handle_key_event(ctrl_x), Action::None);
+
+        a.handle_key(KeyCode::Char('/'));
+        a.handle_key(KeyCode::Char('p'));
+        let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        a.handle_key_event(ctrl_u);
+        assert!(a.filter.is_empty(), "Ctrl+U clears filter input");
+
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(a.handle_key_event(ctrl_c), Action::Quit);
     }
 
     #[test]
