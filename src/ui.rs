@@ -85,6 +85,28 @@ pub struct DisplayRow {
     pub moves: i32,
 }
 
+/// True when `row` matches a lowercase `/` filter query across process name,
+/// mapped app group, PID, working directory, or listening TCP port (`:3000`
+/// filters strictly by listening ports; `:` alone lists all listening servers).
+fn row_matches_filter(row: &ProcRow, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    if let Some(port_query) = query.strip_prefix(':') {
+        if port_query.is_empty() {
+            return !row.ports.is_empty();
+        }
+        return row
+            .ports
+            .iter()
+            .any(|port| port.to_string().contains(port_query));
+    }
+    row.name.to_lowercase().contains(query)
+        || app_group(&row.name).to_lowercase().contains(query)
+        || row.pid.to_string().contains(query)
+        || row.cwd.to_lowercase().contains(query)
+        || row.ports.iter().any(|port| port.to_string() == query)
+}
 /// Collapse a process name to its app group by trimming helper/parenthetical
 /// suffixes and mapping common macOS multi-process helper families.
 pub fn app_group(name: &str) -> String {
@@ -312,10 +334,7 @@ impl App {
         };
         let q = self.filter.to_lowercase();
 
-        let filtered = self
-            .raw
-            .iter()
-            .filter(|r| q.is_empty() || r.name.to_lowercase().contains(&q));
+        let filtered = self.raw.iter().filter(|r| row_matches_filter(r, &q));
 
         let mut display: Vec<DisplayRow> = if self.grouped {
             let mut map: HashMap<String, DisplayRow> = HashMap::new();
@@ -1070,6 +1089,53 @@ mod tests {
         assert_eq!(app_group("Code Helper (Renderer)"), "VS Code");
         assert_eq!(app_group("Cursor Helper (Plugin)"), "Cursor");
         assert_eq!(app_group("Google Chrome Helper (GPU)"), "Google Chrome");
+    }
+
+    #[test]
+    fn smart_filter_matches_port_pid_folder_and_mapped_group() {
+        let mut api = row(48213, "node", 20.0);
+        api.ports = vec![3000];
+        api.cwd = "~/work/acme-api".to_string();
+
+        let mut safari = row(59100, "com.apple.WebKit.WebContent", 15.0);
+        safari.cwd = "/".to_string();
+
+        let mut a = app_with(vec![api, safari]);
+
+        // Port query with leading colon
+        a.filter = ":3000".to_string();
+        a.rebuild(true);
+        assert_eq!(a.display.len(), 1);
+        assert_eq!(a.display[0].label, "node");
+
+        // Bare colon lists all listening servers
+        a.filter = ":".to_string();
+        a.rebuild(true);
+        assert_eq!(a.display.len(), 1);
+        assert_eq!(a.display[0].label, "node");
+
+        // Exact port without colon
+        a.filter = "3000".to_string();
+        a.rebuild(true);
+        assert_eq!(a.display.len(), 1);
+
+        // PID match
+        a.filter = "59100".to_string();
+        a.rebuild(true);
+        assert_eq!(a.display.len(), 1);
+        assert_eq!(a.display[0].label, "Safari (WebKit)");
+
+        // Folder match
+        a.filter = "acme-api".to_string();
+        a.rebuild(true);
+        assert_eq!(a.display.len(), 1);
+        assert_eq!(a.display[0].label, "node");
+
+        // Mapped group match
+        a.filter = "safari".to_string();
+        a.rebuild(true);
+        assert_eq!(a.display.len(), 1);
+        assert_eq!(a.display[0].label, "Safari (WebKit)");
     }
 
     #[test]
