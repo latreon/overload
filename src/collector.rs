@@ -22,6 +22,10 @@ pub struct ProcRow {
     /// Working directory with the home folder shown as `~`; empty when the
     /// system does not allow reading it.
     pub cwd: String,
+    /// Executable path with the home folder shown as `~`.
+    pub exe: String,
+    /// Full command line arguments joined by spaces.
+    pub cmd: String,
 }
 
 /// `/Users/me/app` → `~/app` for a home of `/Users/me`.
@@ -119,7 +123,8 @@ impl Collector {
                 .with_cpu()
                 .with_disk_usage()
                 .with_exe(UpdateKind::OnlyIfNotSet)
-                .with_cwd(UpdateKind::OnlyIfNotSet),
+                .with_cwd(UpdateKind::OnlyIfNotSet)
+                .with_cmd(UpdateKind::OnlyIfNotSet),
         );
         let home = std::env::var("HOME").unwrap_or_default();
         let elapsed_secs = self.last_snapshot.elapsed().as_secs_f64().max(0.001);
@@ -146,6 +151,16 @@ impl Collector {
                     .cwd()
                     .map(|path| tilde_path(&path.to_string_lossy(), &home))
                     .unwrap_or_default(),
+                exe: p
+                    .exe()
+                    .map(|path| tilde_path(&path.to_string_lossy(), &home))
+                    .unwrap_or_default(),
+                cmd: p
+                    .cmd()
+                    .iter()
+                    .map(|arg| arg.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(" "),
             })
             .collect();
 

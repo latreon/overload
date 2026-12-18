@@ -85,6 +85,28 @@ pub struct DisplayRow {
     pub moves: i32,
 }
 
+/// True when `row` matches a lowercase `/` filter query across process name,
+/// mapped app group, PID, working directory, or listening TCP port (`:3000`
+/// filters strictly by listening ports; `:` alone lists all listening servers).
+fn row_matches_filter(row: &ProcRow, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    if let Some(port_query) = query.strip_prefix(':') {
+        if port_query.is_empty() {
+            return !row.ports.is_empty();
+        }
+        return row
+            .ports
+            .iter()
+            .any(|port| port.to_string().contains(port_query));
+    }
+    row.name.to_lowercase().contains(query)
+        || app_group(&row.name).to_lowercase().contains(query)
+        || row.pid.to_string().contains(query)
+        || row.cwd.to_lowercase().contains(query)
+        || row.ports.iter().any(|port| port.to_string() == query)
+}
 /// Collapse a process name to its app group by trimming helper/parenthetical
 /// suffixes and mapping common macOS multi-process helper families.
 pub fn app_group(name: &str) -> String {
@@ -140,6 +162,8 @@ pub struct App {
     pub kill_log: VecDeque<(Instant, String)>,
     pub show_help: bool,
     pub show_charts: bool,
+    pub show_inspector: bool,
+    pub inspector_selected: usize,
 }
 
 impl App {
@@ -166,7 +190,33 @@ impl App {
             kill_log: VecDeque::new(),
             show_help: false,
             show_charts: false,
+            show_inspector: false,
+            inspector_selected: 0,
         }
+    }
+
+    /// Individual `ProcRow` members of the currently selected display row,
+    /// ordered according to the active sort.
+    pub fn inspected_members(&self) -> Vec<ProcRow> {
+        let Some(d) = self.display.get(self.selected) else {
+            return Vec::new();
+        };
+        let mut members: Vec<ProcRow> = self
+            .raw
+            .iter()
+            .filter(|r| d.pids.contains(&r.pid))
+            .cloned()
+            .collect();
+        match self.sort {
+            Sort::Ram => members.sort_by(|a, b| {
+                b.mem_bytes
+                    .cmp(&a.mem_bytes)
+                    .then_with(|| b.ram_pct.total_cmp(&a.ram_pct))
+            }),
+            Sort::Name => members.sort_by_key(|r| r.name.to_lowercase()),
+            Sort::Cpu => members.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct)),
+        }
+        members
     }
 
     /// Record one global CPU and memory sample for the sparklines and charts page.
@@ -312,10 +362,7 @@ impl App {
         };
         let q = self.filter.to_lowercase();
 
-        let filtered = self
-            .raw
-            .iter()
-            .filter(|r| q.is_empty() || r.name.to_lowercase().contains(&q));
+        let filtered = self.raw.iter().filter(|r| row_matches_filter(r, &q));
 
         let mut display: Vec<DisplayRow> = if self.grouped {
             let mut map: HashMap<String, DisplayRow> = HashMap::new();
@@ -434,6 +481,15 @@ impl App {
         if self.selected > max {
             self.selected = max;
         }
+        if self.display.is_empty() {
+            self.show_inspector = false;
+            self.inspector_selected = 0;
+        } else if self.show_inspector {
+            let member_max = self.inspected_members().len().saturating_sub(1);
+            if self.inspector_selected > member_max {
+                self.inspector_selected = member_max;
+            }
+        }
     }
 
     #[cfg(test)]
@@ -467,6 +523,12 @@ impl App {
                 _ => {}
             }
             return Action::None;
+        }
+        if self.show_inspector {
+            if mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
+                return Action::None;
+            }
+            return self.handle_inspector_key(code);
         }
         if mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
             return Action::None;
@@ -555,6 +617,13 @@ impl App {
             }
             KeyCode::Char('v') => {
                 self.show_charts = true;
+                Action::None
+            }
+            KeyCode::Char('i') | KeyCode::Enter => {
+                if !self.display.is_empty() {
+                    self.show_inspector = true;
+                    self.inspector_selected = 0;
+                }
                 Action::None
             }
             KeyCode::Char('p') => {
@@ -652,6 +721,63 @@ impl App {
             Action::None
         } else {
             Action::Kill(targets, format!("{rows} selected"))
+        }
+    }
+
+    fn handle_inspector_key(&mut self, code: KeyCode) -> Action {
+        let members = self.inspected_members();
+        let len = members.len();
+        match code {
+            KeyCode::Char('q') => Action::Quit,
+            KeyCode::Esc | KeyCode::Char('i') | KeyCode::Enter => {
+                self.show_inspector = false;
+                Action::None
+            }
+            KeyCode::Char('?') => {
+                self.show_help = true;
+                Action::None
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.inspector_selected + 1 < len {
+                    self.inspector_selected += 1;
+                }
+                Action::None
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.inspector_selected = self.inspector_selected.saturating_sub(1);
+                Action::None
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                self.inspector_selected = 0;
+                Action::None
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                self.inspector_selected = len.saturating_sub(1);
+                Action::None
+            }
+            KeyCode::Char('x') => {
+                let Some(member) = members.get(self.inspector_selected) else {
+                    return Action::None;
+                };
+                if classify(&member.name, member.pid) == Protection::Protected {
+                    self.set_status(
+                        StatusKind::Error,
+                        format!("{} ({}) is protected — not killed", member.name, member.pid),
+                    );
+                    return Action::None;
+                }
+                if len <= 1 {
+                    self.show_inspector = false;
+                }
+                Action::Kill(
+                    vec![KillTarget {
+                        pid: member.pid,
+                        name: member.name.clone(),
+                    }],
+                    format!("{} ({})", member.name, member.pid),
+                )
+            }
+            _ => Action::None,
         }
     }
 
@@ -1070,6 +1196,85 @@ mod tests {
         assert_eq!(app_group("Code Helper (Renderer)"), "VS Code");
         assert_eq!(app_group("Cursor Helper (Plugin)"), "Cursor");
         assert_eq!(app_group("Google Chrome Helper (GPU)"), "Google Chrome");
+    }
+
+    #[test]
+    fn smart_filter_matches_port_pid_folder_and_mapped_group() {
+        let mut api = row(48213, "node", 20.0);
+        api.ports = vec![3000];
+        api.cwd = "~/work/acme-api".to_string();
+
+        let mut safari = row(59100, "com.apple.WebKit.WebContent", 15.0);
+        safari.cwd = "/".to_string();
+
+        let mut a = app_with(vec![api, safari]);
+
+        // Port query with leading colon
+        a.filter = ":3000".to_string();
+        a.rebuild(true);
+        assert_eq!(a.display.len(), 1);
+        assert_eq!(a.display[0].label, "node");
+
+        // Bare colon lists all listening servers
+        a.filter = ":".to_string();
+        a.rebuild(true);
+        assert_eq!(a.display.len(), 1);
+        assert_eq!(a.display[0].label, "node");
+
+        // Exact port without colon
+        a.filter = "3000".to_string();
+        a.rebuild(true);
+        assert_eq!(a.display.len(), 1);
+
+        // PID match
+        a.filter = "59100".to_string();
+        a.rebuild(true);
+        assert_eq!(a.display.len(), 1);
+        assert_eq!(a.display[0].label, "Safari (WebKit)");
+
+        // Folder match
+        a.filter = "acme-api".to_string();
+        a.rebuild(true);
+        assert_eq!(a.display.len(), 1);
+        assert_eq!(a.display[0].label, "node");
+
+        // Mapped group match
+        a.filter = "safari".to_string();
+        a.rebuild(true);
+        assert_eq!(a.display.len(), 1);
+        assert_eq!(a.display[0].label, "Safari (WebKit)");
+    }
+
+    #[test]
+    fn inspector_opens_navigates_group_members_and_kills_selected_helper() {
+        let mut a = app_with(vec![
+            row(1001, "Google Chrome Helper (Renderer)", 40.0),
+            row(1002, "Google Chrome Helper (GPU)", 10.0),
+        ]);
+        a.handle_key(KeyCode::Enter);
+        assert!(a.show_inspector);
+        assert_eq!(a.inspector_selected, 0);
+
+        a.handle_key(KeyCode::Char('j'));
+        assert_eq!(a.inspector_selected, 1);
+
+        assert_eq!(
+            a.handle_key(KeyCode::Char('x')),
+            Action::Kill(
+                vec![KillTarget {
+                    pid: 1002,
+                    name: "Google Chrome Helper (GPU)".to_string(),
+                }],
+                "Google Chrome Helper (GPU) (1002)".to_string(),
+            )
+        );
+        assert!(
+            a.show_inspector,
+            "group inspector stays open for remaining members"
+        );
+
+        a.handle_key(KeyCode::Esc);
+        assert!(!a.show_inspector);
     }
 
     #[test]
