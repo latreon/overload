@@ -13,7 +13,9 @@ use crossterm::terminal::{
 };
 use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
 use ratatui::prelude::*;
-use ratatui::widgets::{Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Sparkline, Table};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Sparkline, Table, Wrap,
+};
 use std::collections::VecDeque;
 use std::io::{self, stdout};
 use std::process::{Command, Stdio};
@@ -32,7 +34,7 @@ const FOLDER_TABLE: u16 = 160;
 const FOLDER_WIDTH: u16 = 24;
 /// Name column width on wide screens, so the detail columns get the space.
 const NAME_WIDTH: u16 = 24;
-const HELP: &str = " j/k/↑↓ move · / filter · c m n sort · t group · space mark · p pin · x kill · X kill one · v charts · ? help · q quit ";
+const HELP: &str = " j/k/↑↓ move · i/⏎ inspect · / filter · c m n sort · t group · space mark · p pin · x kill · X kill one · v charts · ? help · q quit ";
 /// Key bar for narrow terminals, where `HELP` would be cut off.
 const SHORT_HELP: &str = " j/k/↑↓ move · / filter · c m n sort · x kill · ? all keys · q quit ";
 
@@ -649,6 +651,9 @@ fn render(frame: &mut Frame, app: &App, stats: &SysStats) {
 
     frame.render_widget(table, table_area);
 
+    if app.show_inspector {
+        render_inspector(frame, app, area);
+    }
     if app.show_help {
         render_help(frame, app, area);
     }
@@ -687,12 +692,188 @@ fn render_charts(frame: &mut Frame, app: &App, stats: &SysStats, area: Rect) {
     }
 }
 
+/// Centered modal showing full command, folder, ports, and individual group members.
+fn render_inspector(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(row) = app.display.get(app.selected) else {
+        return;
+    };
+    let members = app.inspected_members();
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(Color::DarkGray);
+    let cyan = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+
+    let width = (area.width.saturating_sub(4)).clamp(40.min(area.width), 100.min(area.width));
+    let height = (area.height.saturating_sub(2)).clamp(10.min(area.height), 24.min(area.height));
+    let popup = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+
+    let ports_txt = if row.ports.is_empty() {
+        "none".to_string()
+    } else {
+        row.ports
+            .iter()
+            .map(|p| format!(":{p}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    let mut lines: Vec<Line> = vec![Line::from(vec![
+        Span::styled(format!("  {} ", row.label), bold),
+        Span::styled(
+            if row.protected {
+                "· protected "
+            } else if row.count > 1 {
+                "· app group "
+            } else {
+                "· process "
+            },
+            if row.protected {
+                Style::default().fg(Color::Yellow)
+            } else {
+                dim
+            },
+        ),
+        Span::styled(
+            format!(
+                "CPU {:.1}% · MEM {} ({:.1}%) · R {}/s · W {}/s · up {}",
+                row.cpu_pct,
+                format_bytes(row.mem_bytes),
+                row.ram_pct,
+                format_bytes(row.read_per_sec),
+                format_bytes(row.write_per_sec),
+                format_duration(row.run_time_secs),
+            ),
+            dim,
+        ),
+    ])];
+    lines.push(Line::from(vec![
+        Span::styled("  ports   ", cyan),
+        Span::raw(ports_txt),
+    ]));
+
+    if members.len() <= 1 {
+        if let Some(m) = members.first() {
+            lines.push(Line::from(vec![
+                Span::styled("  pid     ", cyan),
+                Span::raw(format!("{} ({})", m.pid, m.state)),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled("  folder  ", cyan),
+                Span::raw(if m.cwd.is_empty() { "—" } else { &m.cwd }),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled("  binary  ", cyan),
+                Span::raw(if m.exe.is_empty() { "—" } else { &m.exe }),
+            ]));
+            lines.push(Line::raw(""));
+            lines.push(Line::styled("  command", cyan));
+            let cmd_txt = if m.cmd.is_empty() { &m.name } else { &m.cmd };
+            lines.push(Line::raw(format!("  {cmd_txt}")));
+        }
+    } else {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            format!("  Members ({}) — j/k select, x kill one:", members.len()),
+            bold,
+        ));
+        let avail = height.saturating_sub(11).max(3) as usize;
+        let offset = if members.len() <= avail {
+            0
+        } else {
+            app.inspector_selected
+                .saturating_sub(avail / 2)
+                .min(members.len() - avail)
+        };
+        let end = (offset + avail).min(members.len());
+        for (vi, m) in members[offset..end].iter().enumerate() {
+            let idx = offset + vi;
+            let sel = idx == app.inspector_selected;
+            let marker = if sel { "▸" } else { " " };
+            let m_ports = if m.ports.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " :{}",
+                    m.ports
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",:")
+                )
+            };
+            let style = if sel {
+                Style::default()
+                    .bg(Color::Indexed(238))
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            lines.push(Line::styled(
+                format!(
+                    "  {marker} {:>6}  {:>5.1}%  {:>8}  {}{}",
+                    m.pid,
+                    m.cpu_pct,
+                    format_bytes(m.mem_bytes),
+                    m.name,
+                    m_ports,
+                ),
+                style,
+            ));
+        }
+        if let Some(sel_m) = members.get(app.inspector_selected) {
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                Span::styled("  folder  ", cyan),
+                Span::raw(if sel_m.cwd.is_empty() {
+                    "—"
+                } else {
+                    &sel_m.cwd
+                }),
+            ]));
+            let cmd_txt = if sel_m.cmd.is_empty() {
+                &sel_m.name
+            } else {
+                &sel_m.cmd
+            };
+            lines.push(Line::from(vec![
+                Span::styled("  cmd     ", cyan),
+                Span::raw(path_tail(cmd_txt, width.saturating_sub(14) as usize)),
+            ]));
+        }
+    }
+
+    let bottom = if members.len() > 1 {
+        " j/k select member · x kill member · i / enter / esc close "
+    } else {
+        " x kill · i / enter / esc close "
+    };
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .title(" inspect ")
+                .title_bottom(Span::styled(bottom, dim)),
+        ),
+        popup,
+    );
+}
+
 /// Centered popup with every key and the recent kills.
 fn render_help(frame: &mut Frame, app: &App, area: Rect) {
     let keys = [
         ("j/k / ↑↓", "move down / up"),
         ("g / G", "jump to top / bottom"),
-        ("/", "filter by name"),
+        ("i / Enter", "inspect process, command, folder & members"),
+        ("/", "filter by name, :port, pid, or folder"),
         ("c m n", "sort by CPU, memory, name"),
         ("t", "group helpers on or off"),
         ("space", "mark a row, Esc clears marks"),
@@ -926,9 +1107,9 @@ USAGE:
     overload --help                Show this help
 
 TUI KEYS:
-    j/k / ↑↓  move      g / G   top / bottom     / filter
-    c m n     sort      t       group helpers    space mark
-    p         pin       x       kill             X kill heaviest only
+    j/k / ↑↓  move      g / G   top / bottom     / filter (name/:port/pid/dir)
+    i / Enter inspect   c m n   sort             t group helpers
+    space     mark      p       pin              x kill / X kill heaviest
     v         charts    ?       help             q / ^C quit";
 
 fn main() -> io::Result<()> {
@@ -1663,6 +1844,21 @@ mod tests {
         assert!(text.contains("CPU · now 78%"));
         assert!(text.contains("MEMORY · now 61%"));
         assert!(text.contains("v / esc back"));
+    }
+
+    #[test]
+    fn render_inspector_shows_folder_and_command_even_on_narrow_screen() {
+        let mut app = App::new();
+        let mut p = proc(48213, "node", 30.0, 1.0);
+        p.cwd = "~/work/secret-api".to_string();
+        p.cmd = "node dist/server.js --port 3000".to_string();
+        p.ports = vec![3000];
+        app.set_rows(vec![p]);
+        app.show_inspector = true;
+        let text = rendered_text(&app, 80, 18);
+        assert!(text.contains("inspect"));
+        assert!(text.contains("~/work/secret-api"));
+        assert!(text.contains("dist/server.js"));
     }
 
     #[test]
