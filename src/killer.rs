@@ -2,6 +2,9 @@ use crate::classifier::{classify, Protection};
 use nix::sys::signal::{kill as nix_kill, Signal};
 use nix::unistd::Pid;
 use std::time::Duration;
+use sysinfo::{
+    Pid as SysPid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, RefreshKind, System,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum KillError {
@@ -11,25 +14,79 @@ pub enum KillError {
     Other,
 }
 
-/// Returns true if the process exists (including as a zombie).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveProc {
+    pub pid: u32,
+    pub name: String,
+    pub start_time: u64,
+    pub is_zombie: bool,
+}
+
+/// Query the OS for the current identity and state of `pid`.
+pub fn probe_live_proc(pid: u32) -> Option<LiveProc> {
+    let mut sys = System::new_with_specifics(RefreshKind::nothing());
+    let spid = SysPid::from_u32(pid);
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[spid]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    let proc_ref = sys.process(spid)?;
+    Some(LiveProc {
+        pid,
+        name: proc_ref.name().to_string_lossy().into_owned(),
+        start_time: proc_ref.start_time(),
+        is_zombie: proc_ref.status() == ProcessStatus::Zombie,
+    })
+}
+
+/// Returns true if the process exists and is not already a zombie.
 pub fn is_alive(pid: u32) -> bool {
-    // A pid that doesn't fit in i32 can't name a real process here.
     let Ok(raw) = i32::try_from(pid) else {
         return false;
     };
-    // Signal 0 performs error checking without sending a signal.
-    match nix_kill(Pid::from_raw(raw), None) {
-        Ok(()) => true,
-        Err(nix::errno::Errno::EPERM) => true, // exists, but not ours
-        Err(_) => false,
+    let eperm = match nix_kill(Pid::from_raw(raw), None) {
+        Ok(()) => false,
+        Err(nix::errno::Errno::EPERM) => true,
+        Err(_) => return false,
+    };
+    match probe_live_proc(pid) {
+        Some(live) => !live.is_zombie,
+        None => eperm,
     }
 }
 
-/// Pure helper: returns true only if the process is still alive AND still
-/// classifies as Killable. Called before the deferred SIGKILL to guard
-/// against PID reuse — a recycled PID may belong to a protected process.
-pub fn should_sigkill(pid: u32, name: &str) -> bool {
-    is_alive(pid) && classify(name, pid) == Protection::Killable
+/// Pure decision helper for deferred `SIGKILL` escalation.
+/// Rejects dead/zombie processes, protected live names/pids, and recycled PIDs
+/// whose OS `start_time` changed since `SIGTERM` was sent.
+pub fn should_sigkill_live(expected_start_time: Option<u64>, live: Option<&LiveProc>) -> bool {
+    let Some(proc_info) = live else {
+        return false;
+    };
+    if proc_info.is_zombie {
+        return false;
+    }
+    if classify(&proc_info.name, proc_info.pid) != Protection::Killable {
+        return false;
+    }
+    if let Some(expected) = expected_start_time {
+        if proc_info.start_time != expected {
+            return false;
+        }
+    }
+    true
+}
+
+/// Live OS check called before deferred `SIGKILL` to guard against PID reuse.
+pub fn should_sigkill(pid: u32, expected_start_time: Option<u64>) -> bool {
+    let Ok(raw) = i32::try_from(pid) else {
+        return false;
+    };
+    if nix_kill(Pid::from_raw(raw), None).is_err() {
+        return false;
+    }
+    let live = probe_live_proc(pid);
+    should_sigkill_live(expected_start_time, live.as_ref())
 }
 
 /// Send SIGTERM; if still alive after 2s, send SIGKILL. Refuses protected pids.
@@ -37,6 +94,17 @@ pub fn kill(pid: u32, name: &str) -> Result<(), KillError> {
     if classify(name, pid) == Protection::Protected {
         return Err(KillError::Protected);
     }
+
+    let before = probe_live_proc(pid);
+    if let Some(ref live) = before {
+        if classify(&live.name, pid) == Protection::Protected {
+            return Err(KillError::Protected);
+        }
+        if live.is_zombie {
+            return Err(KillError::NotFound);
+        }
+    }
+    let expected_start_time = before.map(|p| p.start_time);
 
     let raw = i32::try_from(pid).map_err(|_| KillError::Other)?;
     let target = Pid::from_raw(raw);
@@ -47,15 +115,11 @@ pub fn kill(pid: u32, name: &str) -> Result<(), KillError> {
         Err(_) => return Err(KillError::Other),
     }
 
-    // Escalate in the background so the UI never blocks.
-    // We capture `name` as an owned String so we can re-classify inside the
-    // thread. PIDs can be recycled within the 2-second sleep window: if the
-    // original process exited and a new protected process inherited that PID,
-    // sending SIGKILL without re-checking would violate the protection invariant.
-    let owned_name = name.to_owned();
+    // Escalate in the background so the UI never blocks. Re-queries live OS
+    // process metadata after 2s so recycled PIDs or zombies are never SIGKILLed.
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(2));
-        if should_sigkill(pid, &owned_name) {
+        if should_sigkill(pid, expected_start_time) {
             let _ = nix_kill(target, Signal::SIGKILL);
         }
     });
@@ -70,27 +134,64 @@ mod tests {
     use std::process::Command;
     use std::thread::sleep;
 
-    // --- should_sigkill pure-logic tests ---
+    // --- should_sigkill pure & live logic tests ---
 
     #[test]
     fn should_sigkill_false_for_protected_name() {
-        // A protected name must never be escalated, regardless of liveness.
-        // We use pid 5000 (well above 100) so the low-pid guard doesn't fire —
-        // only the name-based protection should block it.
-        assert!(!should_sigkill(5000, "launchd"));
-        assert!(!should_sigkill(5000, "kernel_task"));
+        let launchd = LiveProc {
+            pid: 5000,
+            name: "launchd".to_string(),
+            start_time: 100,
+            is_zombie: false,
+        };
+        let kernel = LiveProc {
+            pid: 5000,
+            name: "kernel_task".to_string(),
+            start_time: 100,
+            is_zombie: false,
+        };
+        assert!(!should_sigkill_live(Some(100), Some(&launchd)));
+        assert!(!should_sigkill_live(Some(100), Some(&kernel)));
+    }
+
+    #[test]
+    fn should_sigkill_false_when_start_time_changed_on_pid_reuse() {
+        let recycled = LiveProc {
+            pid: 5000,
+            name: "innocent_worker".to_string(),
+            start_time: 1002,
+            is_zombie: false,
+        };
+        assert!(!should_sigkill_live(Some(1000), Some(&recycled)));
+        assert!(should_sigkill_live(Some(1002), Some(&recycled)));
+    }
+
+    #[test]
+    fn should_sigkill_false_for_zombie() {
+        let zombie = LiveProc {
+            pid: 5000,
+            name: "node".to_string(),
+            start_time: 1000,
+            is_zombie: true,
+        };
+        assert!(!should_sigkill_live(Some(1000), Some(&zombie)));
     }
 
     #[test]
     fn should_sigkill_false_for_dead_pid() {
-        // pid 999_999 is virtually guaranteed to not exist.
-        assert!(!should_sigkill(999_999, "ghost"));
+        assert!(!should_sigkill(999_999, None));
     }
 
     #[test]
     fn should_sigkill_false_for_low_pid_regardless_of_name() {
-        // Pids < 100 are always protected by classify().
-        assert!(!should_sigkill(1, "sleep"));
+        let low = LiveProc {
+            pid: 1,
+            name: "sleep".to_string(),
+            start_time: 100,
+            is_zombie: false,
+        };
+        assert!(!should_sigkill_live(Some(100), Some(&low)));
+        assert!(!should_sigkill(1, None));
     }
 
     fn spawn_sleeper() -> u32 {
@@ -109,6 +210,23 @@ mod tests {
     }
 
     #[test]
+    fn is_alive_false_for_unreaped_zombie_child() {
+        let pid = spawn_sleeper();
+        assert!(is_alive(pid), "sleeper should start alive");
+        nix_kill(Pid::from_raw(pid as i32), Signal::SIGKILL).unwrap();
+        // Wait briefly for kernel to mark child as zombie WITHOUT reaping it yet.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while std::time::Instant::now() < deadline && is_alive(pid) {
+            sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !is_alive(pid),
+            "unreaped zombie child must not be reported alive"
+        );
+        reap(pid);
+    }
+
+    #[test]
     fn is_alive_true_for_running_then_false_after_kill() {
         let pid = spawn_sleeper();
         assert!(is_alive(pid), "sleeper should be alive");
@@ -120,8 +238,11 @@ mod tests {
 
     #[test]
     fn kill_refuses_protected() {
-        // pid < 100 is protected regardless of liveness
         assert_eq!(kill(1, "launchd"), Err(KillError::Protected));
+        assert_eq!(
+            kill(std::process::id(), "spoofed_name"),
+            Err(KillError::Protected)
+        );
     }
 
     #[test]
@@ -138,7 +259,7 @@ mod tests {
         let pid = spawn_sleeper();
         nix_kill(Pid::from_raw(pid as i32), Signal::SIGKILL).unwrap();
         sleep(Duration::from_millis(300));
-        // reaping note: child may be a zombie; use a clearly-unused high pid instead
+        reap(pid);
         assert_eq!(kill(999_999, "ghost"), Err(KillError::NotFound));
     }
 }
