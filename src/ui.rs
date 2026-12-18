@@ -27,6 +27,20 @@ pub enum Action {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusKind {
+    Progress,
+    Success,
+    Alert,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusMsg {
+    pub kind: StatusKind,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sort {
     Cpu,
     Ram,
@@ -88,7 +102,7 @@ pub struct App {
     raw: Vec<ProcRow>,
     pub display: Vec<DisplayRow>,
     pub selected: usize,
-    pub status: Option<String>,
+    pub status: Option<StatusMsg>,
     /// Issued kills not yet observed gone: (pids, label).
     pending: Vec<(Vec<u32>, String)>,
     pub grouped: bool,
@@ -156,12 +170,41 @@ impl App {
             [single] => single.to_string(),
             many => format!("{} procs", many.len()),
         };
-        self.status = Some(format!("killing {label} ({detail})…"));
+        self.set_status(StatusKind::Progress, format!("killing {label} ({detail})…"));
         self.pending.push((pids, label));
+    }
+
+    pub fn set_status(&mut self, kind: StatusKind, text: impl Into<String>) {
+        self.status = Some(StatusMsg {
+            kind,
+            text: text.into(),
+        });
+    }
+
+    pub fn visible_marked_count(&self) -> usize {
+        self.display
+            .iter()
+            .filter(|d| self.marked.contains(&d.key))
+            .count()
     }
 
     pub fn set_rows(&mut self, rows: Vec<ProcRow>) {
         self.raw = rows;
+
+        // Prune marks and pins whose backing process/group no longer exists.
+        let live_keys: HashSet<String> = self
+            .raw
+            .iter()
+            .map(|r| {
+                if self.grouped {
+                    app_group(&r.name)
+                } else {
+                    format!("pid:{}", r.pid)
+                }
+            })
+            .collect();
+        self.marked.retain(|k| live_keys.contains(k));
+        self.pinned.retain(|k| live_keys.contains(k));
 
         // Resolve pending kills against the processes still present.
         let present: std::collections::HashSet<u32> = self.raw.iter().map(|r| r.pid).collect();
@@ -169,7 +212,7 @@ impl App {
         for (pids, label) in pending {
             let alive: Vec<u32> = pids.into_iter().filter(|p| present.contains(p)).collect();
             if alive.is_empty() {
-                self.status = Some(format!("✓ killed {label}"));
+                self.set_status(StatusKind::Success, format!("✓ killed {label}"));
                 self.kill_log.push_back((Instant::now(), label));
                 if self.kill_log.len() > KILL_LOG_LEN {
                     self.kill_log.pop_front();
@@ -204,7 +247,10 @@ impl App {
             }
             still_hot.insert(d.key.clone());
             if !self.alerted.contains(&d.key) {
-                self.status = Some(format!("⚠ {} over {ALERT_CPU:.0}% CPU for 30s", d.label));
+                self.status = Some(StatusMsg {
+                    kind: StatusKind::Alert,
+                    text: format!("⚠ {} over {ALERT_CPU:.0}% CPU for 30s", d.label),
+                });
                 self.new_alerts.push(d.label.clone());
             }
         }
@@ -399,12 +445,16 @@ impl App {
         match code {
             KeyCode::Char('q') => Action::Quit,
             KeyCode::Esc => {
-                // Esc clears an active selection first; only quits when idle.
-                if self.marked.is_empty() {
-                    Action::Quit
-                } else {
+                // Esc clears active filter first, then marks; quits only when idle.
+                if !self.filter.is_empty() {
+                    self.filter.clear();
+                    self.rebuild(true);
+                    Action::None
+                } else if !self.marked.is_empty() {
                     self.marked.clear();
                     Action::None
+                } else {
+                    Action::Quit
                 }
             }
             KeyCode::Char(' ') => {
@@ -463,6 +513,8 @@ impl App {
             }
             KeyCode::Char('t') => {
                 self.grouped = !self.grouped;
+                self.marked.clear();
+                self.pinned.clear();
                 self.rebuild(false);
                 Action::None
             }
@@ -485,7 +537,10 @@ impl App {
                     return Action::None;
                 };
                 if d.protected {
-                    self.status = Some(format!("{} is protected — not killed", d.label));
+                    self.set_status(
+                        StatusKind::Error,
+                        format!("{} is protected — not killed", d.label),
+                    );
                     return Action::None;
                 }
                 let target = self
@@ -495,14 +550,17 @@ impl App {
                 Action::Kill(vec![target], format!("{} ({pid})", d.label))
             }
             KeyCode::Char('x') => {
-                if !self.marked.is_empty() {
+                if self.visible_marked_count() > 0 {
                     return self.kill_marked();
                 }
                 let Some(d) = self.display.get(self.selected) else {
                     return Action::None;
                 };
                 if d.protected {
-                    self.status = Some(format!("{} is protected — not killed", d.label));
+                    self.set_status(
+                        StatusKind::Error,
+                        format!("{} is protected — not killed", d.label),
+                    );
                     Action::None
                 } else {
                     Action::Kill(d.targets.clone(), d.label.clone())
@@ -531,13 +589,15 @@ impl App {
             })
     }
 
-    /// Kill every marked, non-protected row. Clears the marks.
+    /// Kill every visible marked, non-protected row. Clears the processed marks.
     fn kill_marked(&mut self) -> Action {
         let mut targets = Vec::new();
         let mut rows = 0usize;
         let mut skipped_protected = 0usize;
+        let mut consumed = Vec::new();
         for d in &self.display {
             if self.marked.contains(&d.key) {
+                consumed.push(d.key.clone());
                 if d.protected {
                     skipped_protected += 1;
                 } else {
@@ -546,11 +606,14 @@ impl App {
                 }
             }
         }
-        self.marked.clear();
+        for key in consumed {
+            self.marked.remove(&key);
+        }
         if targets.is_empty() {
-            self.status = Some(format!(
-                "nothing killable selected ({skipped_protected} protected)"
-            ));
+            self.set_status(
+                StatusKind::Error,
+                format!("nothing killable selected ({skipped_protected} protected)"),
+            );
             Action::None
         } else {
             Action::Kill(targets, format!("{rows} selected"))
@@ -708,10 +771,14 @@ mod tests {
     }
 
     #[test]
-    fn x_on_protected_returns_none_and_sets_status() {
+    fn x_on_protected_returns_none_and_sets_error_status() {
         let mut a = app_with(vec![row(50, "WindowServer", 42.0)]);
         assert_eq!(a.handle_key(KeyCode::Char('x')), Action::None);
-        assert!(a.status.is_some());
+        assert_eq!(
+            a.status.as_ref().map(|s| s.kind),
+            Some(StatusKind::Error),
+            "protected refusal must carry Error kind, never Success"
+        );
     }
 
     #[test]
@@ -815,10 +882,16 @@ mod tests {
     fn register_kill_then_disappearance_flips_status_to_killed() {
         let mut a = app_with(vec![row(8981, "python", 99.0), row(1, "a", 1.0)]);
         a.register_kill(vec![8981], "python".to_string());
-        assert!(a.status.as_deref().unwrap().contains("killing"));
+        assert_eq!(a.status.as_ref().unwrap().kind, StatusKind::Progress);
+        assert!(a.status.as_ref().unwrap().text.contains("killing"));
         a.set_rows(vec![row(1, "a", 1.0)]);
-        let s = a.status.as_deref().unwrap();
-        assert!(s.contains("killed") && s.contains("python"), "got: {s}");
+        let st = a.status.as_ref().unwrap();
+        assert_eq!(st.kind, StatusKind::Success);
+        assert!(
+            st.text.contains("killed") && st.text.contains("python"),
+            "got: {}",
+            st.text
+        );
     }
 
     #[test]
@@ -830,7 +903,7 @@ mod tests {
         a.register_kill(vec![1, 2], "Chrome".to_string());
         // Only pid 1 died; pid 2 still alive → still killing.
         a.set_rows(vec![row(2, "Chrome Helper", 5.0)]);
-        assert!(a.status.as_deref().unwrap().contains("killing"));
+        assert!(a.status.as_ref().unwrap().text.contains("killing"));
     }
 
     #[test]
@@ -895,16 +968,43 @@ mod tests {
     }
 
     #[test]
-    fn esc_clears_marks_before_quitting() {
-        let mut a = app_with(vec![row(8981, "python", 99.0)]);
-        a.handle_key(KeyCode::Char(' ')); // mark one
-        assert_eq!(a.handle_key(KeyCode::Esc), Action::None, "esc clears marks");
+    fn esc_clears_active_filter_then_marks_before_quitting() {
+        let mut a = app_with(vec![row(8981, "python", 99.0), row(8982, "node", 50.0)]);
+        a.handle_key(KeyCode::Char(' ')); // mark python
+        a.handle_key(KeyCode::Char('/'));
+        a.handle_key(KeyCode::Char('d'));
+        a.handle_key(KeyCode::Enter); // commit filter "d" -> only node visible
+        assert_eq!(a.display.len(), 1);
+        assert_eq!(
+            a.handle_key(KeyCode::Esc),
+            Action::None,
+            "first Esc clears committed filter without quitting"
+        );
+        assert!(a.filter.is_empty());
+        assert_eq!(a.display.len(), 2);
+        assert_eq!(
+            a.handle_key(KeyCode::Esc),
+            Action::None,
+            "second Esc clears marks"
+        );
         assert!(a.marked.is_empty());
         assert_eq!(
             a.handle_key(KeyCode::Esc),
             Action::Quit,
-            "esc quits when idle"
+            "third Esc quits when idle"
         );
+    }
+
+    #[test]
+    fn exited_rows_prune_stale_marks_and_pins() {
+        let mut a = app_with(vec![row(8981, "python", 99.0), row(8982, "node", 50.0)]);
+        a.handle_key(KeyCode::Char(' '));
+        a.handle_key(KeyCode::Char('p'));
+        assert_eq!(a.marked.len(), 1);
+        assert_eq!(a.pinned.len(), 1);
+        a.set_rows(vec![row(8982, "node", 50.0)]);
+        assert!(a.marked.is_empty(), "exited process mark pruned");
+        assert!(a.pinned.is_empty(), "exited process pin pruned");
     }
 
     #[test]

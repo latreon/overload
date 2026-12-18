@@ -5,7 +5,7 @@ mod ports;
 mod ui;
 
 use crate::collector::{Collector, SysStats};
-use crate::ui::{Action, App, Sort, ALERT_CPU, HISTORY_LEN};
+use crate::ui::{Action, App, Sort, StatusKind, ALERT_CPU, HISTORY_LEN};
 use crossterm::event::{self, Event};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -39,15 +39,12 @@ const SHORT_HELP: &str = " j/k/↑↓ move · / filter · c m n sort · x kill �
 /// Levels for sparkline / bar glyphs, low → high.
 const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
-/// Style the persistent action line by what it reports.
-fn action_style(status: &str) -> Style {
-    let base = if status.contains("killed") {
-        Style::default().fg(Color::Green)
-    } else if status.contains("killing") {
-        Style::default().fg(Color::Yellow)
-    } else {
-        // protected / permission denied / other errors
-        Style::default().fg(Color::Red)
+/// Style the persistent action line by its typed status kind.
+fn action_style(kind: StatusKind) -> Style {
+    let base = match kind {
+        StatusKind::Success => Style::default().fg(Color::Green),
+        StatusKind::Progress | StatusKind::Alert => Style::default().fg(Color::Yellow),
+        StatusKind::Error => Style::default().fg(Color::Red),
     };
     base.add_modifier(Modifier::BOLD)
 }
@@ -604,7 +601,10 @@ fn render(frame: &mut Frame, app: &App, stats: &SysStats) {
                 .add_modifier(Modifier::BOLD),
         ));
     } else if let Some(status) = &app.status {
-        title.push(Span::styled(format!(" {status} "), action_style(status)));
+        title.push(Span::styled(
+            format!(" {} ", status.text),
+            action_style(status.kind),
+        ));
     }
     let mut view_state = Vec::new();
     if !app.filtering && !app.filter.is_empty() {
@@ -613,8 +613,9 @@ fn render(frame: &mut Frame, app: &App, stats: &SysStats) {
     if !app.grouped {
         view_state.push("ungrouped".to_string());
     }
-    if !app.marked.is_empty() {
-        view_state.push(format!("{} marked", app.marked.len()));
+    let visible_marked = app.visible_marked_count();
+    if visible_marked > 0 {
+        view_state.push(format!("{visible_marked} marked"));
     }
     if !app.pinned.is_empty() {
         view_state.push(format!("{} pinned", app.pinned.len()));
@@ -1261,7 +1262,7 @@ fn run<B: Backend>(
                                 }
                             }
                             if killed.is_empty() {
-                                app.status = Some(format!("{label}: {last_err:?}"));
+                                app.set_status(StatusKind::Error, format!("{label}: {last_err:?}"));
                             } else {
                                 app.register_kill(killed, label);
                             }
