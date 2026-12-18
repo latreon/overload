@@ -11,11 +11,13 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
+use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Table};
 use std::collections::VecDeque;
 use std::io::{self, stdout};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const REFRESH: Duration = Duration::from_millis(1500);
@@ -732,6 +734,25 @@ fn notify(label: &str) {
     }
 }
 
+static TERM_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_termination_signal(_: i32) {
+    TERM_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+fn install_signal_handlers() {
+    TERM_REQUESTED.store(false, Ordering::Relaxed);
+    let action = SigAction::new(
+        SigHandler::Handler(handle_termination_signal),
+        SaFlags::empty(),
+        SigSet::empty(),
+    );
+    for sig in [Signal::SIGTERM, Signal::SIGHUP] {
+        // SAFETY: handler only performs an async-signal-safe atomic store.
+        let _ = unsafe { sigaction(sig, &action) };
+    }
+}
+
 /// RAII guard that restores the terminal on every exit path — including panics.
 /// Raw mode and the alternate screen are both restored in `drop`, so even if
 /// `run` panics the terminal is left in a usable state.
@@ -966,6 +987,7 @@ fn snapshot_with_ports(collector: &mut Collector) -> Vec<collector::ProcRow> {
 }
 
 fn run_tui() -> io::Result<()> {
+    install_signal_handlers();
     enable_raw_mode()?;
     let mut out = stdout();
     execute!(out, EnterAlternateScreen)?;
@@ -1010,9 +1032,21 @@ fn run<B: Backend>(
     last: &mut Instant,
 ) -> io::Result<()> {
     loop {
+        if TERM_REQUESTED.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         terminal.draw(|f| render(f, app, stats))?;
 
-        if event::poll(Duration::from_millis(200))? {
+        let has_event = match event::poll(Duration::from_millis(200)) {
+            Ok(ready) => ready,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => false,
+            Err(err) => return Err(err),
+        };
+        if TERM_REQUESTED.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        if has_event {
             if let Event::Key(key) = event::read()? {
                 if key.kind == event::KeyEventKind::Press {
                     match app.handle_key(key.code) {
@@ -1313,5 +1347,14 @@ mod tests {
         assert_eq!(format_duration(38 * 60), "38m");
         assert_eq!(format_duration(6 * 3_600 + 12 * 60), "6h 12m");
         assert_eq!(format_duration(2 * 86_400 + 4 * 3_600), "2d 4h");
+    }
+
+    #[test]
+    fn termination_signal_sets_clean_exit_flag() {
+        install_signal_handlers();
+        assert!(!TERM_REQUESTED.load(Ordering::Relaxed));
+        nix::sys::signal::raise(Signal::SIGTERM).unwrap();
+        assert!(TERM_REQUESTED.load(Ordering::Relaxed));
+        TERM_REQUESTED.store(false, Ordering::Relaxed);
     }
 }
